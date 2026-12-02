@@ -1,0 +1,75 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="theme-color" content="#101925">
+  <title>Pulse Five · 리듬 플레이어</title>
+  <link rel="stylesheet" href="style.css">
+  <script defer src="chart.js"></script>
+  <script defer src="game.js"></script>
+</head>
+<body>
+  <main class="studio">
+    <header class="masthead">
+      <div><p class="eyebrow">PULSE FIVE</p><h1>리듬 플레이어</h1></div>
+      <p class="edition">개인용 · 비상업용</p>
+    </header>
+
+    <div class="layout">
+      <aside class="controls" aria-label="곡과 게임 설정">
+        <section class="panel song">
+          <h2>곡 선택</h2>
+          <p id="song-name" class="song-name">Signal Run</p>
+          <p id="song-detail" class="muted">내장 데모 · 132 BPM</p>
+          <div class="file-actions">
+            <label class="file-button">음악 열기<input id="audio-file" type="file" aria-label="음악 열기" accept="audio/*,.mp3,.wav,.ogg,.m4a,.flac"></label>
+            <button id="demo" type="button">데모</button>
+          </div>
+          <p id="load-status" class="muted" role="status">음악은 이 기기에서만 처리됩니다.</p>
+        </section>
+
+        <section class="panel settings">
+          <h2>플레이 설정</h2>
+          <div class="fields">
+            <label>레인<select id="lanes"><option value="7">7키</option><option value="5">5키</option></select></label>
+            <label>난이도<select id="difficulty"><option value="easy">쉬움</option><option value="normal" selected>보통</option><option value="hard">어려움</option></select></label>
+            <label class="custom">채보<select id="chart-mode"><option value="auto">자동 분석</option><option value="bpm">BPM 입력</option><option value="file" disabled>채보 파일</option></select></label>
+            <label class="custom manual" hidden>BPM<input id="bpm" type="number" value="120" min="20" max="400" step="any"></label>
+            <label class="custom manual" hidden>첫 박자 (초)<input id="first-beat" type="number" value="0.5" min="0" step="any"></label>
+            <label>노트 속도<input id="speed" type="number" value="5" min="1" max="10" step="0.5"></label>
+            <label>판정 보정 (ms)<input id="offset" type="number" value="0" min="-200" max="200" step="1"></label>
+          </div>
+          <label class="file-button chart-file custom">채보 JSON 열기<input id="chart-file" type="file" aria-label="채보 JSON 열기" accept=".json,application/json"></label>
+          <label class="volume">음량<input id="volume" type="range" value="65" min="0" max="100"></label>
+        </section>
+      </aside>
+
+      <section class="play" aria-label="리듬 게임">
+        <div class="hud">
+          <div><span>점수</span><strong id="score">0000000</strong></div>
+          <div><span>정확도</span><strong id="accuracy">—</strong></div>
+          <div><span>최대 콤보</span><strong id="best">0</strong></div>
+          <button id="pause" type="button" disabled>일시정지</button>
+        </div>
+        <progress id="progress" max="1" value="0" aria-label="곡 진행률"></progress>
+        <div class="stage" id="stage">
+          <canvas id="highway" aria-label="노트가 내려오는 레인"></canvas>
+          <div id="feedback" class="feedback" aria-hidden="true"></div>
+          <div id="overlay" class="overlay">
+            <div class="overlay-content">
+              <h2 id="overlay-title">Signal Run</h2>
+              <p id="overlay-detail">노트가 판정선에 닿으면 키를 누르세요.<br>길게 이어진 노트는 끝까지 누르세요.</p>
+              <div id="results" class="results" hidden></div>
+              <button id="start" type="button" class="primary">연주 시작</button>
+              <button id="quit" type="button" hidden>곡 선택</button>
+            </div>
+          </div>
+        </div>
+        <div id="pads" class="pads" aria-label="레인 입력"></div>
+        <footer class="play-footer"><span>키보드 또는 터치</span><span><kbd>Esc</kbd> 일시정지</span></footer>
+      </section>
+    </div>
+  </main>
+</body>
+</html>
