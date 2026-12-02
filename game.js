@@ -4,7 +4,9 @@ const ui = Object.fromEntries(Array.from(document.querySelectorAll("[id]"), node
 const canvas = ui.highway;
 const graphics = canvas.getContext("2d");
 const colors = ["#88d8ff", "#bfadff", "#88d8ff", "#a4f4db", "#88d8ff", "#bfadff", "#88d8ff"];
-const editable = [ui["audio-file"], ui.demo, ui.lanes, ui.difficulty, ui["chart-mode"], ui["chart-file"], ui.bpm, ui["first-beat"], ui.speed, ui.offset];
+const chartMode = ui["chart-mode"];
+const editChart = ui["edit-chart"];
+const editable = [ui["audio-file"], ui.demo, ui.lanes, ui.difficulty, chartMode, ui["chart-file"], editChart, ui.bpm, ui["first-beat"], ui.speed, ui.offset];
 const demoSong = { name: "Signal Run", detail: "내장 데모 · 132 BPM" };
 const guidance = "노트가 판정선에 닿으면 키를 누르세요.\n길게 이어진 노트는 끝까지 누르세요.";
 let song = demoSong;
@@ -29,11 +31,11 @@ function setState(next) {
   state = next;
   const controlsLocked = !["ready", "results"].includes(state);
   for (const control of editable) control.disabled = controlsLocked;
-  if (!controlsLocked && ui["chart-mode"].value === "file") {
+  if (!controlsLocked && savedChart()) {
     ui.lanes.disabled = true;
     ui.difficulty.disabled = true;
   }
-  ui.start.disabled = state === "loading" || state === "switching";
+  ui.start.disabled = ["loading", "switching", "editing"].includes(state);
   ui.pause.disabled = !["running", "paused"].includes(state);
   ui.pause.textContent = state === "paused" ? "계속하기" : "일시정지";
   ui.overlay.hidden = state === "running";
@@ -59,6 +61,22 @@ function show(title, detail, button, results = null) {
 
 function laneCount() {
   return Number(ui.lanes.value);
+}
+
+function savedChart() {
+  if (chartMode.value === "file") return song.chart;
+  if (chartMode.value === "edited") return song.edited;
+  return null;
+}
+
+function currentNotes(duration) {
+  const lanes = laneCount();
+  const difficulty = ui.difficulty.value;
+  if (song === demoSong) return PulseChart.grid(0.5 + 48 * 60 / PulseChart.demoBpm, lanes, difficulty, PulseChart.demoBpm, 0.5);
+  const chart = savedChart();
+  if (chart) return chart.notes;
+  if (chartMode.value === "bpm") return PulseChart.grid(duration, lanes, difficulty, ui.bpm.valueAsNumber, ui["first-beat"].valueAsNumber);
+  return PulseChart.fromPeaks(song.peaks, duration, lanes, difficulty);
 }
 
 function makePads() {
@@ -90,17 +108,19 @@ function configureSong(message) {
   ui["song-name"].textContent = song.name;
   ui["song-detail"].textContent = song.detail;
   ui["load-status"].textContent = message;
-  ui["chart-mode"].value = "auto";
-  ui["chart-mode"].options[2].disabled = !song.chart;
+  chartMode.value = "auto";
   refreshSettings();
 }
 
 function refreshSettings() {
-  const mode = ui["chart-mode"].value;
-  if (mode === "file") ui.lanes.value = song.chart.laneCount;
-  for (const node of document.querySelectorAll(".custom")) node.hidden = song === demoSong || (node.classList.contains("manual") && mode !== "bpm");
+  const chart = savedChart();
+  if (chart) ui.lanes.value = chart.laneCount;
+  chartMode.querySelector('[value="file"]').disabled = !song.chart;
+  chartMode.querySelector('[value="edited"]').disabled = !song.edited;
+  editChart.hidden = song === demoSong;
+  for (const node of document.querySelectorAll(".custom")) node.hidden = song === demoSong || (node.classList.contains("manual") && chartMode.value !== "bpm");
   run = null;
-  show(song.name, mode === "file" ? `${song.chart.name} · ${song.chart.notes.length}노트\n${guidance}` : guidance, "연주 시작");
+  show(song.name, chart ? `${chart.name} · ${chart.notes.length}노트\n${guidance}` : guidance, "연주 시작");
   setState("ready");
   makePads();
   updateHud();
@@ -119,7 +139,7 @@ ui["audio-file"].addEventListener("change", async event => {
     const peaks = await PulseChart.analyze(buffer);
     const duration = `${Math.floor(buffer.duration / 60)}:${String(Math.floor(buffer.duration % 60)).padStart(2, "0")}`;
     song = { name: file.name.replace(/\.[^.]+$/, "") || file.name, detail: `내 음악 · ${duration}`, buffer, peaks };
-    configureSong("자동 노트가 음악과 어긋나면 BPM과 첫 박자를 입력하거나 채보를 여세요.");
+    configureSong("노트 타이밍은 채보 검토·편집에서 곡을 들으며 확인할 수 있습니다.");
   } catch (error) {
     refreshSettings();
     ui["load-status"].textContent = "음악을 읽을 수 없습니다. 브라우저에서 재생되는 MP3 또는 WAV 파일을 확인하세요.";
@@ -133,8 +153,7 @@ ui["chart-file"].addEventListener("change", async event => {
   setState("loading");
   try {
     song.chart = PulseChart.fromJson(JSON.parse(await file.text()), song.buffer.duration);
-    ui["chart-mode"].options[2].disabled = false;
-    ui["chart-mode"].value = "file";
+    chartMode.value = "file";
     refreshSettings();
     ui["load-status"].textContent = "채보를 불러왔습니다.";
   } catch (error) {
@@ -143,11 +162,41 @@ ui["chart-file"].addEventListener("change", async event => {
   }
 });
 
+editChart.addEventListener("click", () => {
+  if (song === demoSong || !["ready", "results"].includes(state)) return;
+  const previousState = state;
+  try {
+    const lanes = laneCount();
+    const notes = currentNotes(song.buffer.duration);
+    song.envelope ??= PulseChart.waveform(song.buffer);
+    setState("editing");
+    PulseEditor.open({
+      context: audio, output: gain, buffer: song.buffer, peaks: song.peaks, envelope: song.envelope,
+      notes, laneCount: lanes, name: song.name,
+      onClose(edited) {
+        if (!edited) {
+          setState(previousState);
+          editChart.focus();
+          return;
+        }
+        song.edited = { laneCount: lanes, name: "수정 채보", notes: edited };
+        chartMode.value = "edited";
+        refreshSettings();
+        ui["load-status"].textContent = "수정 채보를 적용했습니다.";
+        ui.start.focus();
+      }
+    });
+  } catch (error) {
+    setState(previousState);
+    ui["load-status"].textContent = error.message || "채보를 열 수 없습니다.";
+  }
+});
+
 ui.demo.addEventListener("click", () => {
   song = demoSong;
   configureSong("음악은 이 기기에서만 처리됩니다.");
 });
-for (const field of [ui.lanes, ui.difficulty, ui["chart-mode"]]) field.addEventListener("change", refreshSettings);
+for (const field of [ui.lanes, ui.difficulty, chartMode]) field.addEventListener("change", refreshSettings);
 ui.volume.addEventListener("input", () => {
   if (gain) gain.gain.value = Number(ui.volume.value) / 100;
 });
@@ -161,13 +210,8 @@ async function start() {
     await audio.resume();
     const buffer = song === demoSong ? (demoSong.buffer ??= PulseChart.demo(audio)) : song.buffer;
     const lanes = laneCount();
-    const difficulty = ui.difficulty.value;
-    let notes;
-    if (song === demoSong) notes = PulseChart.grid(0.5 + 48 * 60 / PulseChart.demoBpm, lanes, difficulty, PulseChart.demoBpm, 0.5);
-    else if (ui["chart-mode"].value === "file") notes = song.chart.notes;
-    else if (ui["chart-mode"].value === "bpm") notes = PulseChart.grid(buffer.duration, lanes, difficulty, ui.bpm.valueAsNumber, ui["first-beat"].valueAsNumber);
-    else notes = PulseChart.fromPeaks(song.peaks, buffer.duration, lanes, difficulty);
-    if (!notes.length) throw new Error("연주할 노트를 찾지 못했습니다. BPM과 첫 박자를 입력하거나 채보를 불러오세요.");
+    const notes = currentNotes(buffer.duration);
+    if (!notes.length) throw new Error("연주할 노트를 찾지 못했습니다. 채보를 편집하거나 BPM과 첫 박자를 입력하세요.");
     if (!ui.speed.checkValidity() || !ui.offset.checkValidity() || !ui.speed.value || !ui.offset.value) {
       throw new Error("노트 속도는 1~10, 판정 보정은 -200~200ms 범위로 입력하세요.");
     }

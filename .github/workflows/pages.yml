@@ -7,6 +7,7 @@ on:
       - index.html
       - style.css
       - chart.js
+      - editor.js
       - game.js
       - .github/workflows/pages.yml
   workflow_dispatch:
@@ -35,7 +36,7 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/pulse-five-site"
-          cp -- index.html style.css chart.js game.js "$RUNNER_TEMP/pulse-five-site/"
+          cp -- index.html style.css chart.js editor.js game.js "$RUNNER_TEMP/pulse-five-site/"
       - name: Upload Pages artifact
         uses: actions/upload-pages-artifact@v4
         with:

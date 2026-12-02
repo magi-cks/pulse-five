@@ -103,6 +103,45 @@ const PulseChart = (() => {
     return assign(selected.map(peak => peak.time), laneCount, difficulty, duration, 0);
   }
 
+  function lowerBound(items, time) {
+    let first = 0;
+    let end = items.length;
+    while (first < end) {
+      const middle = Math.floor((first + end) / 2);
+      if (items[middle].time < time) first = middle + 1;
+      else end = middle;
+    }
+    return first;
+  }
+
+  function nearestOnset(peaks, time, radius = 0.12) {
+    const index = lowerBound(peaks, time);
+    const before = peaks[index - 1];
+    const after = peaks[index];
+    const beforeDistance = before ? time - before.time : Infinity;
+    const afterDistance = after ? after.time - time : Infinity;
+    const nearest = beforeDistance <= afterDistance ? before : after;
+    return nearest && Math.min(beforeDistance, afterDistance) <= radius + 1e-9 ? nearest : null;
+  }
+
+  function waveform(buffer) {
+    const hop = Math.max(1, Math.floor(buffer.sampleRate / 100), Math.ceil(buffer.length / 200000));
+    const bins = new Float32Array(Math.ceil(buffer.length / hop));
+    const stride = Math.max(1, Math.ceil(buffer.length / 1500000));
+    // Bound the work for long buffers and keep each channel's transients visible.
+    for (let channel = 0; channel < Math.min(2, buffer.numberOfChannels); channel++) {
+      const samples = buffer.getChannelData(channel);
+      for (let bin = 0; bin < bins.length; bin++) {
+        const first = bin * hop;
+        const last = Math.min(buffer.length, first + hop) - 1;
+        let peak = Math.max(bins[bin], Math.abs(samples[last]));
+        for (let index = first; index <= last; index += stride) peak = Math.max(peak, Math.abs(samples[index]));
+        bins[bin] = Math.min(1, peak);
+      }
+    }
+    return { bins, secondsPerBin: hop / buffer.sampleRate };
+  }
+
   function fromJson(chart, duration) {
     if (!chart || chart.formatVersion !== 1 || ![5, 7].includes(chart.laneCount) || !Number.isSafeInteger(chart.ppq) || chart.ppq < 1 ||
         !Number.isSafeInteger(chart.gridOriginUs) || !Array.isArray(chart.tempoPoints) || !chart.tempoPoints.length || chart.tempoPoints.length > 10000 ||
@@ -149,6 +188,45 @@ const PulseChart = (() => {
     return { laneCount: chart.laneCount, name: typeof chart.name === "string" ? chart.name.slice(0, 90) : "가져온 채보", notes };
   }
 
+  function toJson(notes, laneCount, name, duration) {
+    if (!Number.isFinite(duration) || duration <= 0 || ![5, 7].includes(laneCount) ||
+        !Array.isArray(notes) || notes.length === 0 || notes.length > 100000) {
+      throw new Error("노트가 1개 이상인 5레인 또는 7레인 채보를 내보낼 수 있습니다.");
+    }
+
+    const ppq = 960;
+    // A constant export grid gives a quarter millisecond per tick.
+    const bpm = 250;
+    const secondsPerTick = 60 / (ppq * bpm);
+    let lastTick = Math.floor(duration / secondsPerTick);
+    if (lastTick * secondsPerTick > duration) lastTick--;
+    if (!Number.isSafeInteger(lastTick)) throw new Error("곡 길이가 내보낼 수 있는 범위를 벗어납니다.");
+    const tick = seconds => Math.min(lastTick, Math.round(seconds / secondsPerTick));
+    const exported = notes.map(note => {
+      if (!note || !Number.isInteger(note.lane) || note.lane < 0 || note.lane >= laneCount ||
+          !Number.isFinite(note.time) || !Number.isFinite(note.end) || note.time < 0 || note.end < note.time || note.end > duration) {
+        throw new Error("레인 번호와 노트 시간이 곡의 범위 안에 있어야 합니다.");
+      }
+      const kind = note.end > note.time ? "hold" : "tap";
+      const startTick = tick(note.time);
+      const endTick = tick(note.end);
+      if (kind === "hold" && endTick === startTick) throw new Error("내보내려는 롱노트의 길이가 너무 짧습니다.");
+      return { lane: note.lane, kind, startTick, endTick };
+    }).sort((a, b) => a.startTick - b.startTick || a.lane - b.lane);
+
+    const chart = {
+      formatVersion: 1,
+      name: typeof name === "string" && name.trim() ? name.trim().slice(0, 90) : "편집한 채보",
+      laneCount,
+      ppq,
+      gridOriginUs: 0,
+      tempoPoints: [{ tick: 0, bpm }],
+      notes: exported.map((note, index) => ({ id: `n${index + 1}`, ...note }))
+    };
+    fromJson(chart, duration);
+    return chart;
+  }
+
   function demo(context) {
     const beat = 60 / demoBpm;
     const rate = 24000;
@@ -182,5 +260,5 @@ const PulseChart = (() => {
     return buffer;
   }
 
-  return { keys, ranks, weights, windowSeconds, demoBpm, judge, grid, analyze, fromPeaks, fromJson, demo };
+  return { keys, ranks, weights, windowSeconds, demoBpm, judge, grid, analyze, fromPeaks, lowerBound, nearestOnset, waveform, fromJson, toJson, demo };
 })();

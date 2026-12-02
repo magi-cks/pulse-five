@@ -7,6 +7,7 @@
   <title>Pulse Five · 리듬 플레이어</title>
   <link rel="stylesheet" href="style.css">
   <script defer src="chart.js"></script>
+  <script defer src="editor.js"></script>
   <script defer src="game.js"></script>
 </head>
 <body>
@@ -34,13 +35,14 @@
           <div class="fields">
             <label>레인<select id="lanes"><option value="5" selected>5키</option><option value="7">7키</option></select></label>
             <label>난이도<select id="difficulty"><option value="easy">쉬움</option><option value="normal" selected>보통</option><option value="hard">어려움</option></select></label>
-            <label class="custom">채보<select id="chart-mode"><option value="auto">자동 분석</option><option value="bpm">BPM 입력</option><option value="file" disabled>채보 파일</option></select></label>
+            <label class="custom">채보<select id="chart-mode"><option value="auto">자동 분석</option><option value="bpm">BPM 입력</option><option value="file" disabled>채보 파일</option><option value="edited" disabled>수정 채보</option></select></label>
             <label class="custom manual" hidden>BPM<input id="bpm" type="number" value="120" min="20" max="400" step="any"></label>
             <label class="custom manual" hidden>첫 박자 (초)<input id="first-beat" type="number" value="0.5" min="0" step="any"></label>
             <label>노트 속도<input id="speed" type="number" value="5" min="1" max="10" step="0.5"></label>
             <label>판정 보정 (ms)<input id="offset" type="number" value="0" min="-200" max="200" step="1"></label>
           </div>
           <label class="file-button chart-file custom">채보 JSON 열기<input id="chart-file" type="file" aria-label="채보 JSON 열기" accept=".json,application/json"></label>
+          <button id="edit-chart" class="edit-chart" type="button" hidden>채보 검토·편집</button>
           <label class="volume">음량<input id="volume" type="range" value="65" min="0" max="100"></label>
         </section>
       </aside>
@@ -71,5 +73,60 @@
       </section>
     </div>
   </main>
+
+  <dialog id="chart-editor" class="chart-editor" aria-labelledby="editor-title">
+    <header class="editor-header">
+      <div>
+        <h2 id="editor-title">채보 검토·편집</h2>
+        <p id="editor-song" class="muted"></p>
+      </div>
+      <button id="editor-close" type="button" autofocus>닫기</button>
+    </header>
+
+    <div class="editor-body">
+      <div class="editor-transport" aria-label="음악 재생 조작">
+        <button id="editor-play" type="button">음악 재생</button>
+        <button id="editor-back" type="button">5초 뒤로</button>
+        <button id="editor-forward" type="button">5초 앞으로</button>
+        <label class="editor-clicks"><input id="editor-clicks" type="checkbox" checked> 노트 시작음</label>
+      </div>
+      <div class="editor-position">
+        <label for="editor-seek">재생 위치</label>
+        <span id="editor-time">0:00.000</span>
+        <input id="editor-seek" type="range" min="0" value="0" step="any">
+      </div>
+      <canvas id="editor-waveform" class="editor-timeline" aria-label="파형 및 레인 타임라인" aria-describedby="editor-guide"></canvas>
+      <p id="editor-guide" class="muted">레인의 노트를 눌러 선택하고, 빈 곳을 눌러 재생 위치를 옮기세요. 주황색 표시로 소리의 시작점을 가늠할 수 있습니다.</p>
+      <div class="editor-navigation" aria-label="노트 탐색 및 미리 듣기">
+        <button id="editor-prev-note" type="button">이전 노트</button>
+        <button id="editor-next-note" type="button">다음 노트</button>
+        <button id="editor-clear-selection" type="button">선택 해제</button>
+        <button id="editor-preview" type="button">선택 구간 듣기</button>
+      </div>
+
+      <section class="editor-inspector" aria-label="노트 위치 편집">
+        <div class="editor-fields">
+          <label>레인<select id="editor-lane"></select></label>
+          <label>시작 위치 (ms)<input id="editor-start" type="number" min="0" step="any" inputmode="decimal"></label>
+          <label>끝 위치 (ms)<input id="editor-end" type="number" min="0" step="any" inputmode="decimal" placeholder="탭은 비움"></label>
+        </div>
+        <p id="editor-onset" class="editor-onset"></p>
+        <div class="editor-actions" aria-label="노트 수정 작업">
+          <button id="editor-use-time" type="button">재생 위치 입력</button>
+          <button id="editor-move" type="button">선택 노트 수정</button>
+          <button id="editor-snap" type="button">소리 위치로 이동</button>
+          <button id="editor-add" type="button">노트 추가</button>
+          <button id="editor-delete" type="button">선택 노트 삭제</button>
+          <button id="editor-undo" type="button">실행 취소</button>
+        </div>
+        <p id="editor-status" class="muted editor-status" role="status" aria-atomic="true"></p>
+      </section>
+    </div>
+
+    <footer class="editor-footer">
+      <button id="editor-export" type="button">채보 JSON 저장</button>
+      <button id="editor-apply" class="primary" type="button">수정 채보 적용</button>
+    </footer>
+  </dialog>
 </body>
 </html>

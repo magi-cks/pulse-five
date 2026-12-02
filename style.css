@@ -78,6 +78,93 @@ canvas { display: block; width: 100%; height: 100%; }
 .pads button.active { background: var(--lane); color: #102030; }
 .play-footer { padding: 5px 12px; font-size: .76rem; color: var(--muted); }
 kbd { font: inherit; }
+.edit-chart { width: 100%; margin-top: 8px; border-color: #577985; color: var(--accent); }
+.chart-editor {
+  --editor-padding: clamp(12px, 2.2vw, 22px);
+  --editor-top: max(8px, env(safe-area-inset-top));
+  --editor-right: max(8px, env(safe-area-inset-right));
+  --editor-bottom: max(8px, env(safe-area-inset-bottom));
+  --editor-left: max(8px, env(safe-area-inset-left));
+  inset: var(--editor-top) var(--editor-right) var(--editor-bottom) var(--editor-left);
+  width: min(920px, calc(100% - var(--editor-left) - var(--editor-right)));
+  max-width: 100%;
+  max-height: calc(100vh - 16px);
+  max-height: calc(100dvh - var(--editor-top) - var(--editor-bottom));
+  margin: auto;
+  padding: 0;
+  overflow: hidden;
+  border: 1px solid #405574;
+  border-radius: 14px;
+  background: #162334;
+  color: #edf5ff;
+}
+.chart-editor[open] { display: flex; flex-direction: column; }
+.chart-editor::backdrop { background: #09101bcc; }
+.editor-header, .editor-footer {
+  flex: none;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px var(--editor-padding);
+  background: #111d2b;
+}
+.editor-header { justify-content: space-between; border-bottom: 1px solid var(--line); }
+.editor-header > div { min-width: 0; }
+.editor-header h2 { font-size: clamp(1.12rem, 3vw, 1.48rem); }
+#editor-song { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+#editor-close { flex: none; }
+.editor-body { min-height: 0; overflow: auto; overscroll-behavior: contain; padding: 14px var(--editor-padding); }
+.editor-transport, .editor-navigation, .editor-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+}
+.editor-clicks { display: flex; align-items: center; gap: 6px; padding-inline: 4px; color: var(--muted); cursor: pointer; }
+.editor-clicks input { width: 18px; height: 18px; margin: 0; }
+.editor-position {
+  display: grid;
+  grid-template-columns: 1fr auto;
+  column-gap: 8px;
+  align-items: center;
+  margin-top: 9px;
+  font-size: .9rem;
+  color: var(--muted);
+}
+.editor-position span { font-variant-numeric: tabular-nums; }
+.editor-position input { grid-column: 1 / -1; width: 100%; min-height: 25px; margin: 0; }
+.editor-clicks input, .editor-position input { accent-color: var(--accent); }
+.editor-timeline {
+  height: clamp(245px, 35vh, 305px);
+  background: #101a29;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  touch-action: pan-y;
+  cursor: crosshair;
+}
+#editor-guide { margin: 8px 0; }
+.editor-navigation { margin-top: 9px; }
+.editor-inspector { border-top: 1px solid var(--line); margin-top: 12px; padding-top: 10px; }
+.editor-fields { display: grid; grid-template-columns: .8fr 1fr 1fr; gap: 8px; }
+.editor-fields label { display: grid; gap: 4px; min-width: 0; color: var(--muted); font-size: .88rem; }
+.editor-fields :is(input, select) { width: 100%; min-width: 0; color: #edf5ff; }
+.editor-onset { margin: 7px 0; color: #ffbe82; font-size: .89rem; }
+.editor-status { margin-top: 8px; overflow-wrap: anywhere; }
+.editor-footer { justify-content: flex-end; border-top: 1px solid var(--line); }
+.editor-footer .primary { min-width: 0; }
+
+@media (pointer: coarse) {
+  .chart-editor :is(button, .editor-clicks, select, input[type="number"]) { min-height: 44px; }
+  .editor-position input { min-height: 34px; }
+  .editor-fields :is(input, select) { font-size: 1rem; }
+}
+
+@media (max-width: 540px) {
+  .editor-transport, .editor-navigation, .editor-actions { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .editor-footer { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .editor-fields :is(input, select) { padding-inline: 6px; }
+}
+
 @media (max-width: 720px), (max-width: 1024px) and (orientation: portrait) and (pointer: coarse) {
   .studio { --horizontal-padding: 10px; --top-padding: 10px; }
   .masthead { margin-bottom: 8px; }
