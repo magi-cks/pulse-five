@@ -6,6 +6,30 @@ const source = fs.readFileSync(require.resolve("../chart.js"), "utf8");
 const chart = vm.runInNewContext(source + "\nPulseChart", { performance, setTimeout });
 const difficulties = ["easy", "normal", "hard", "expert", "master"];
 
+test("Perfect, Great and Good have symmetric inclusive timing windows", () => {
+  for (const [ms, label, points] of [[0, "Perfect", 1000], [45, "Perfect", 1000],
+    [46, "Great", 700], [80, "Great", 700], [81, "Good", 300], [140, "Good", 300], [141, "Miss", 0]]) {
+    for (const sign of [-1, 1]) {
+      const index = chart.judge(sign * ms / 1000);
+      assert.equal(chart.ranks[index], label);
+      assert.equal(chart.weights[index], points);
+    }
+  }
+});
+
+test("50% is F, and each grade owns its upper boundary", () => {
+  assert.equal(chart.grade(0), "F");
+  assert.equal(chart.grade(500000), "F");
+  assert.equal(chart.grade(504999), "F");
+  assert.equal(chart.percentage(505000), 51);
+  for (const [i, letter] of Array.from("DCBAS").entries()) {
+    const base = 500000 + i * 100000;
+    for (const [extra, suffix] of [[5000, "-"], [34999, "-"], [35000, ""], [40000, ""], [74999, ""], [75000, "+"], [100000, "+"]]) {
+      assert.equal(chart.grade(base + extra), letter + suffix);
+    }
+  }
+});
+
 function recording(duration, rate = 24000) {
   const samples = new Float32Array(Math.round(rate * duration));
   return {

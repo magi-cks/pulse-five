@@ -362,7 +362,7 @@ async function start() {
       zero: audio.currentTime + 3, duration: buffer.duration, pausedTime: 0,
       cursors: Array(lanes).fill(0), holds: Array(lanes).fill(null),
       total: PulseChart.units(notes),
-      counts: [0, 0, 0, 0, 0], earned: 0, judged: 0, combo: 0, best: 0, feedback: "", feedbackUntil: -Infinity
+      counts: PulseChart.ranks.map(() => 0), earned: 0, judged: 0, combo: 0, best: 0, feedback: "", feedbackUntil: -Infinity
     };
     source.start(run.zero);
     setState("running");
@@ -391,7 +391,7 @@ function feedback(rank, time, error) {
   run.counts[rank]++;
   run.judged++;
   run.earned += PulseChart.weights[rank];
-  run.combo = rank === 4 ? 0 : run.combo + 1;
+  run.combo = rank === PulseChart.miss ? 0 : run.combo + 1;
   run.best = Math.max(run.best, run.combo);
   const offset = error === undefined ? "" : ` · ${error > 0 ? "+" : ""}${Math.round(error * 1000)} ms`;
   run.feedback = `${PulseChart.ranks[rank]}${offset}${run.combo > 1 ? `\n${run.combo} COMBO` : ""}`;
@@ -404,9 +404,9 @@ function advanceHold(lane, time) {
   const ends = hold.note.beatEnds;
   // Process all beats crossed in this frame, including after a slow frame.
   while (hold.next < ends.length && time >= ends[hold.next]) {
-    feedback(hold.pressed ? hold.rank : 4, time);
+    feedback(hold.pressed ? hold.rank : PulseChart.miss, time);
     hold.next++;
-    hold.rank = hold.pressed ? 0 : 4;
+    hold.rank = hold.pressed ? 0 : PulseChart.miss;
   }
   if (hold.next === ends.length) run.holds[lane] = null;
 }
@@ -417,9 +417,9 @@ function advanceLane(lane, time) {
   while (run.cursors[lane] < queue.length && time - queue[run.cursors[lane]].time > PulseChart.windowSeconds + 1e-9) {
     const note = queue[run.cursors[lane]++];
     if (note.beatEnds) {
-      run.holds[lane] = { note, next: 0, rank: 4, pressed: false };
+      run.holds[lane] = { note, next: 0, rank: PulseChart.miss, pressed: false };
       advanceHold(lane, time);
-    } else feedback(4, time);
+    } else feedback(PulseChart.miss, time);
   }
 }
 
@@ -440,7 +440,7 @@ function press(input, lane, stamp) {
   if (!note) return;
   const error = time - note.time;
   const rank = PulseChart.judge(error);
-  if (rank === 4) return;
+  if (rank === PulseChart.miss) return;
   run.cursors[lane]++;
   if (!note.beatEnds) return feedback(rank, time, error);
   run.holds[lane] = { note, next: 0, rank, pressed: true };
@@ -460,13 +460,13 @@ function release(input, stamp, canceled = false) {
   const hold = run.holds[lane];
   if (!hold) return;
   const remaining = hold.note.end - time;
-  if (!canceled && remaining <= PulseChart.windowSeconds && hold.next === hold.note.beatEnds.length - 1) {
+  if (!canceled && remaining <= PulseChart.windowSeconds + 1e-9 && hold.next === hold.note.beatEnds.length - 1) {
     // Releasing within the tail window completes the last beat only once.
     feedback(Math.max(hold.rank, PulseChart.judge(remaining)), time);
     run.holds[lane] = null;
   } else {
     hold.pressed = false;
-    hold.rank = 4;
+    hold.rank = PulseChart.miss;
   }
 }
 
@@ -502,7 +502,8 @@ function finish() {
   run.source.disconnect();
   updateHud(1);
   setState("results");
-  show("연주 완료", song.name, "다시 연주", run.counts);
+  const score = scoreFor(run.total);
+  show(`연주 완료 · ${PulseChart.grade(score)}`, `${song.name}\n종합 점수 ${score.toLocaleString("ko-KR")}점 · ${ui.accuracy.textContent}`, "다시 연주", run.counts);
   draw();
 }
 
@@ -517,11 +518,15 @@ function frame() {
   animation = requestAnimationFrame(frame);
 }
 
+function scoreFor(units) {
+  return units ? Math.floor(1000 * run.earned / units) : 0;
+}
+
 function updateHud(progress = 0) {
   ui.progress.value = Math.max(0, Math.min(1, progress));
-  ui.score.textContent = String(run ? Math.floor(1000 * run.earned / run.total) : 0).padStart(7, "0");
+  ui.score.textContent = String(scoreFor(run?.total)).padStart(7, "0");
   ui.best.textContent = run?.best ?? 0;
-  ui.accuracy.textContent = run?.judged ? `${(run.earned / (10 * run.judged)).toFixed(2)}%` : "—";
+  ui.accuracy.textContent = run?.judged ? `${PulseChart.percentage(scoreFor(run.judged))}%` : "—";
 }
 
 // Integrate velocity over the time between now and each note. This keeps

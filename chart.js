@@ -2,11 +2,12 @@
 
 const PulseChart = (() => {
   const keys = { 5: ["D", "F", "Space", "J", "K"], 7: ["S", "D", "F", "Space", "J", "K", "L"] };
-  const ranks = ["Perfect+", "Perfect", "Great", "Good", "Miss"];
-  const weights = [1000, 990, 700, 300, 0];
-  const windowSeconds = 0.12;
+  const ranks = ["Perfect", "Great", "Good", "Miss"];
+  const miss = ranks.length - 1;
+  const weights = [1000, 700, 300, 0];
+  const windowSeconds = 0.14;
   const demoBpm = 132;
-  const thresholds = [0.022, 0.045, 0.08, windowSeconds];
+  const thresholds = [0.045, 0.08, windowSeconds];
   // Easy and Normal use the timing profiles of the earlier Normal and Hard.
   // The upper tiers select shorter intervals and arrange accents in phrases.
   const levels = {
@@ -19,7 +20,19 @@ const PulseChart = (() => {
 
   function judge(error) {
     const rank = thresholds.findIndex(limit => Math.abs(error) <= limit + 1e-9);
-    return rank < 0 ? 4 : rank;
+    return rank < 0 ? miss : rank;
+  }
+
+  function percentage(score) {
+    return Math.round(score / 10000);
+  }
+
+  function grade(score) {
+    const percent = percentage(score);
+    if (percent <= 50) return "F";
+    const band = Math.floor((percent - 51) / 10);
+    const within = (percent - 51) % 10 + 1;
+    return "DCBAS"[band] + (within <= 3 ? "-" : within <= 7 ? "" : "+");
   }
 
   // A beat is scored when it has been held. Keep the measured tail as the
@@ -847,6 +860,6 @@ const PulseChart = (() => {
     return buffer;
   }
 
-  return { keys, ranks, weights, windowSeconds, demoBpm, judge, grid, analyze, fromPeaks, forThumbs, beatAt, withBeats, units,
+  return { keys, ranks, miss, weights, windowSeconds, demoBpm, judge, percentage, grade, grid, analyze, fromPeaks, forThumbs, beatAt, withBeats, units,
     lowerBound, nearestOnset, waveform, fromJson, toJson, demo };
 })();
