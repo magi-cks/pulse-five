@@ -2,6 +2,7 @@
 
 const ui = Object.fromEntries(Array.from(document.querySelectorAll("[id]"), node => [node.id, node]));
 const canvas = ui.highway;
+const playfield = ui.playfield;
 const graphics = canvas.getContext("2d");
 const colors = ["#88d8ff", "#bfadff", "#88d8ff", "#a4f4db", "#88d8ff", "#bfadff", "#88d8ff"];
 const chartMode = ui["chart-mode"];
@@ -30,6 +31,7 @@ function setupAudio() {
 
 function setState(next) {
   state = next;
+  playfield.classList.toggle("playing", state === "running");
   const controlsLocked = !["ready", "results"].includes(state);
   for (const control of editable) control.disabled = controlsLocked;
   if (!controlsLocked && savedChart()) {
@@ -114,8 +116,18 @@ function enterPadLane(input, lane, stamp) {
 }
 
 function tracePadMovement(input, previous, sample, bounds) {
-  const x = sample.clientX;
+  let x = sample.clientX;
   const y = sample.clientY;
+  // Ignore small sideways drift at a lane edge during vertical thumb motion.
+  // Keep initial taps exact and retain the full path of deliberate swipes.
+  const current = inputs.get(input);
+  if (sample.pointerType === "touch" && current !== undefined) {
+    const width = bounds.width / pads.length;
+    const left = bounds.left + current * width;
+    const right = left + width;
+    const slack = Math.min(5, width * 0.08);
+    if (x >= left - slack && x < right + slack) x = Math.max(left, Math.min(right - 0.01, x));
+  }
   const dx = x - previous.x;
   const dy = y - previous.y;
   const lane = padLaneAt(x, y, bounds);
@@ -153,12 +165,21 @@ function tracePadMovement(input, previous, sample, bounds) {
   previous.stamp = sample.timeStamp;
 }
 
-ui.pads.addEventListener("pointerdown", event => {
-  if (event.button !== 0 || state !== "running") return;
-  const lane = padLaneAt(event.clientX, event.clientY, ui.pads.getBoundingClientRect());
+// Keep native gestures available in menus, settings, the editor and the HUD.
+function suppressPlayGesture(event) {
+  if (state === "running" && event.cancelable) event.preventDefault();
+}
+for (const type of ["contextmenu", "selectstart", "dragstart"]) {
+  playfield.addEventListener(type, suppressPlayGesture, true);
+}
+playfield.addEventListener("touchstart", suppressPlayGesture, { passive: false });
+
+playfield.addEventListener("pointerdown", event => {
+  if (event.button !== 0 || state !== "running" || (event.pointerType === "mouse" && event.ctrlKey)) return;
+  const lane = padLaneAt(event.clientX, event.clientY, playfield.getBoundingClientRect());
   if (lane < 0) return;
   event.preventDefault();
-  ui.pads.setPointerCapture(event.pointerId);
+  playfield.setPointerCapture(event.pointerId);
   padPointers.set(event.pointerId, { x: event.clientX, y: event.clientY, stamp: event.timeStamp });
   press(`p${event.pointerId}`, lane, event.timeStamp);
 });
@@ -166,20 +187,33 @@ ui.pads.addEventListener("pointerdown", event => {
 function trackPadPointer(event) {
   const previous = padPointers.get(event.pointerId);
   if (!previous) return;
-  const bounds = ui.pads.getBoundingClientRect();
+  const bounds = playfield.getBoundingClientRect();
   const input = `p${event.pointerId}`;
   for (const sample of event.getCoalescedEvents?.() ?? []) tracePadMovement(input, previous, sample, bounds);
   tracePadMovement(input, previous, event, bounds);
 }
 
-ui.pads.addEventListener("pointermove", trackPadPointer);
+playfield.addEventListener("pointermove", trackPadPointer);
 for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
-  ui.pads.addEventListener(type, event => {
-    if (type === "lostpointercapture" && event.target !== ui.pads) return;
+  playfield.addEventListener(type, event => {
+    if (type === "lostpointercapture" && event.target !== playfield) return;
     if (type === "pointerup") trackPadPointer(event);
     padPointers.delete(event.pointerId);
     release(`p${event.pointerId}`, event.timeStamp, type !== "pointerup");
   });
+}
+
+function clearPausedInputs() {
+  for (const id of padPointers.keys()) {
+    if (playfield.hasPointerCapture(id)) playfield.releasePointerCapture(id);
+  }
+  padPointers.clear();
+  inputs.clear();
+  down.fill(0);
+  for (const pad of pads) pad.classList.remove("active");
+  // A pause is not a release judgement. Re-grip before the next beat to
+  // continue the hold. Without a new press, no further beats are awarded.
+  for (const hold of run.holds) if (hold) hold.pressed = false;
 }
 
 function configureSong(message) {
@@ -318,6 +352,7 @@ async function start() {
     };
     source.start(run.zero);
     setState("running");
+    playfield.closest(".play").scrollIntoView({ block: "nearest", inline: "nearest" });
     updateHud();
     animation = requestAnimationFrame(frame);
   } catch (error) {
@@ -355,7 +390,7 @@ function advanceHold(lane, time) {
   const ends = hold.note.beatEnds;
   // Process all beats crossed in this frame, including after a slow frame.
   while (hold.next < ends.length && time >= ends[hold.next]) {
-    feedback(hold.rank, time);
+    feedback(hold.pressed ? hold.rank : 4, time);
     hold.next++;
     hold.rank = hold.pressed ? 0 : 4;
   }
@@ -426,7 +461,8 @@ async function togglePause() {
     run.pausedTime = rawTime();
     cancelAnimationFrame(animation);
     setState("switching");
-    show("일시정지", "준비되면 연주를 계속하세요.", "계속하기");
+    clearPausedInputs();
+    show("일시정지", run.holds.some(Boolean) ? "계속한 뒤 롱노트를 다시 눌러 주세요." : "준비되면 연주를 계속하세요.", "계속하기");
     try {
       await audio.suspend();
       setState("paused");
@@ -534,6 +570,11 @@ function drawNote(x, width, head, end, color, note, y, next = 0) {
 }
 
 document.addEventListener("keydown", event => {
+  if (state === "running" && (event.ctrlKey || event.metaKey) && event.code === "KeyA" &&
+      (event.target === document.body || playfield.contains(event.target))) {
+    event.preventDefault();
+    return;
+  }
   if (event.code === "Escape" && ["running", "paused"].includes(state)) {
     event.preventDefault();
     if (!event.repeat) togglePause();
@@ -554,10 +595,12 @@ document.addEventListener("keyup", event => {
 function interrupt() {
   if (state !== "running") return;
   togglePause();
-  padPointers.clear();
-  for (const input of inputs.keys()) release(input, performance.now(), true);
 }
 window.addEventListener("blur", interrupt);
+window.addEventListener("pagehide", interrupt);
+window.screen.orientation?.addEventListener("change", () => {
+  if (padPointers.size) interrupt();
+});
 document.addEventListener("visibilitychange", () => { if (document.hidden) interrupt(); });
 ui.start.addEventListener("click", start);
 ui.pause.addEventListener("click", togglePause);

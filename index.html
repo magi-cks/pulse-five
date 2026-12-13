@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#101925">
   <title>Pulse Five · 리듬 플레이어</title>
-  <link rel="stylesheet" href="style.css?v=thumbs1">
+  <link rel="stylesheet" href="style.css?v=lanes2">
   <script defer src="chart.js?v=thumbs1"></script>
   <script defer src="editor.js?v=thumbs1"></script>
-  <script defer src="game.js?v=thumbs1"></script>
+  <script defer src="game.js?v=lanes2"></script>
 </head>
 <body>
   <main class="studio">
@@ -56,21 +56,23 @@
           <button id="pause" type="button" disabled>일시정지</button>
         </div>
         <progress id="progress" max="1" value="0" aria-label="곡 진행률"></progress>
-        <div class="stage" id="stage">
-          <canvas id="highway" aria-label="노트가 내려오는 레인"></canvas>
-          <div id="feedback" class="feedback" aria-hidden="true"></div>
-          <div id="overlay" class="overlay">
-            <div class="overlay-content">
-              <h2 id="overlay-title">Signal Run</h2>
-              <p id="overlay-detail">노트가 판정선에 닿으면 키를 누르세요.<br>길게 이어진 노트는 끝까지 누르세요.</p>
-              <div id="results" class="results" hidden></div>
-              <button id="start" type="button" class="primary">연주 시작</button>
-              <button id="quit" type="button" hidden>곡 선택</button>
+        <div id="playfield">
+          <div class="stage" id="stage">
+            <canvas id="highway" aria-label="노트가 내려오는 레인"></canvas>
+            <div id="feedback" class="feedback" aria-hidden="true"></div>
+            <div id="overlay" class="overlay">
+              <div class="overlay-content">
+                <h2 id="overlay-title">Signal Run</h2>
+                <p id="overlay-detail">노트가 판정선에 닿으면 키를 누르세요.<br>길게 이어진 노트는 끝까지 누르세요.</p>
+                <div id="results" class="results" hidden></div>
+                <button id="start" type="button" class="primary">연주 시작</button>
+                <button id="quit" type="button" hidden>곡 선택</button>
+              </div>
             </div>
           </div>
+          <div id="pads" class="pads" aria-label="레인 입력"></div>
+          <footer class="play-footer"><span>레인 전체 터치 · 좌우 슬라이드</span><span><kbd>Esc</kbd> 일시정지</span></footer>
         </div>
-        <div id="pads" class="pads" aria-label="레인 입력"></div>
-        <footer class="play-footer"><span>키보드 · 터치 · 좌우 슬라이드</span><span><kbd>Esc</kbd> 일시정지</span></footer>
       </section>
     </div>
   </main>
