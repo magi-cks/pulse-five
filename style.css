@@ -51,7 +51,7 @@ h2 { font-size: .95rem; }
 .fields { display: grid; grid-template-columns: 1fr 1fr; gap: 9px; margin: 11px 0; }
 .fields label { font-size: .83rem; color: var(--muted); display: grid; gap: 4px; min-width: 0; }
 .fields :is(input,select) { width: 100%; color: #edf5ff; }
-.fields label:has(#chart-mode) { grid-column: span 2; }
+.fields label:has(#grip), .fields label:has(#chart-mode) { grid-column: span 2; }
 .volume { display: grid; grid-template-columns: auto 1fr; gap: 12px; margin-top: 9px; color: var(--muted); font-size: .85rem; }
 .volume input, progress { accent-color: var(--accent); min-width: 0; }
 .play { min-width: 0; overflow: hidden; border: 1px solid var(--line); border-radius: 14px; background: #0d1724; }

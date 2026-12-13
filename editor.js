@@ -9,9 +9,9 @@ const PulseEditor = (() => {
   const onsetRadius = 0.18;
   let draft;
 
-  function open({ context, output, buffer, peaks, envelope, notes, laneCount, name, onClose }) {
+  function open({ context, output, buffer, peaks, envelope, notes, laneCount, name, beat, onClose }) {
     const keys = PulseChart.keys[laneCount];
-    draft = { context, output, buffer, peaks, envelope, keys, name, onClose,
+    draft = { context, output, buffer, peaks, envelope, keys, name, beat, onClose,
       notes: [...notes], byLane: [], position: 0, viewStart: 0, selected: null,
       history: [], request: 0, pending: false, preview: null, animation: 0 };
     updateLanes();
@@ -218,6 +218,14 @@ const PulseEditor = (() => {
         updateControls();
         status("노트 위치가 그대로입니다.");
         return;
+      }
+    }
+    if (note && note.end > note.time) {
+      if (previous?.beatEnds && Math.abs((previous.end - previous.time) - (note.end - note.time)) < 0.0011) {
+        note.beatEnds = previous.beatEnds.map((t, i) =>
+          i === previous.beatEnds.length - 1 ? note.end : note.time + (t - previous.time));
+      } else {
+        note = PulseChart.withBeats(note, draft.beat ?? PulseChart.beatAt(draft.peaks, note.time));
       }
     }
     draft.history.push({ notes: draft.notes, selected: draft.selected });

@@ -6,9 +6,9 @@ const graphics = canvas.getContext("2d");
 const colors = ["#88d8ff", "#bfadff", "#88d8ff", "#a4f4db", "#88d8ff", "#bfadff", "#88d8ff"];
 const chartMode = ui["chart-mode"];
 const editChart = ui["edit-chart"];
-const editable = [ui["audio-file"], ui.demo, ui.lanes, ui.difficulty, chartMode, ui["chart-file"], editChart, ui.bpm, ui["first-beat"], ui.speed, ui.offset];
+const editable = [ui["audio-file"], ui.demo, ui.lanes, ui.difficulty, ui.grip, chartMode, ui["chart-file"], editChart, ui.bpm, ui["first-beat"], ui.speed, ui.offset];
 const demoSong = { name: "Signal Run", detail: "내장 데모 · 132 BPM" };
-const guidance = "노트가 판정선에 닿으면 키를 누르세요.\n길게 이어진 노트는 끝까지 누르세요.";
+const guidance = "노트가 판정선에 닿으면 누르세요.\n롱노트는 누른 채로 한 박마다 1콤보를 얻습니다.";
 let song = demoSong;
 let audio;
 let gain;
@@ -73,13 +73,14 @@ function savedChart() {
 function currentNotes(duration) {
   const lanes = laneCount();
   const difficulty = ui.difficulty.value;
-  if (song === demoSong) return PulseChart.grid(0.5 + 48 * 60 / PulseChart.demoBpm, lanes, difficulty, PulseChart.demoBpm, 0.5);
+  const thumbs = ui.grip.value === "thumbs";
+  if (song === demoSong) return PulseChart.grid(0.5 + 48 * 60 / PulseChart.demoBpm, lanes, difficulty, PulseChart.demoBpm, 0.5, thumbs);
   const chart = savedChart();
-  if (chart) return chart.notes;
-  if (chartMode.value === "bpm") return PulseChart.grid(duration, lanes, difficulty, ui.bpm.valueAsNumber, ui["first-beat"].valueAsNumber);
-  if (song.autoChart?.lanes !== lanes || song.autoChart.difficulty !== difficulty) {
-    const notes = PulseChart.fromPeaks(song.peaks, duration, lanes, difficulty);
-    song.autoChart = { lanes, difficulty, notes };
+  if (chart) return thumbs ? PulseChart.forThumbs(chart.notes, lanes, difficulty) : chart.notes;
+  if (chartMode.value === "bpm") return PulseChart.grid(duration, lanes, difficulty, ui.bpm.valueAsNumber, ui["first-beat"].valueAsNumber, thumbs);
+  if (song.autoChart?.lanes !== lanes || song.autoChart.difficulty !== difficulty || song.autoChart.thumbs !== thumbs) {
+    const notes = PulseChart.fromPeaks(song.peaks, duration, lanes, difficulty, thumbs);
+    song.autoChart = { lanes, difficulty, thumbs, notes };
   }
   return song.autoChart.notes;
 }
@@ -198,11 +199,11 @@ function refreshSettings() {
   for (const node of document.querySelectorAll(".custom")) node.hidden = song === demoSong || (node.classList.contains("manual") && chartMode.value !== "bpm");
   run = null;
   let detail = guidance;
-  if (chart) detail = `${chart.name} · ${chart.notes.length}노트\n${guidance}`;
-  else if (song !== demoSong && chartMode.value === "auto") {
-    const notes = currentNotes(song.buffer.duration);
+  if (chart || song === demoSong || chartMode.value === "auto") {
+    const notes = currentNotes(song.buffer?.duration);
     const holds = notes.filter(note => note.end > note.time).length;
-    detail = `탭 ${notes.length - holds}개 · 롱노트 ${holds}개\n${guidance}`;
+    const mode = chart && ui.grip.value === "thumbs" ? "양엄지용으로 재배치 · 원본 유지\n" : "";
+    detail = `${mode}탭 ${notes.length - holds}개 · 롱노트 ${holds}개 · 최대 ${PulseChart.units(notes)}콤보\n${guidance}`;
   }
   show(song.name, detail, "연주 시작");
   setState("ready");
@@ -236,7 +237,7 @@ ui["chart-file"].addEventListener("change", async event => {
   if (!file || song === demoSong) return;
   setState("loading");
   try {
-    song.chart = PulseChart.fromJson(JSON.parse(await file.text()), song.buffer.duration);
+    song.chart = PulseChart.fromJson(JSON.parse(await file.text()), song.buffer.duration, song.peaks);
     chartMode.value = "file";
     refreshSettings();
     ui["load-status"].textContent = "채보를 불러왔습니다.";
@@ -251,12 +252,15 @@ editChart.addEventListener("click", () => {
   const previousState = state;
   try {
     const lanes = laneCount();
-    const notes = currentNotes(song.buffer.duration);
+    // Keep user-authored lanes intact in the editor. Thumb routing only
+    // affects the playable copy of an imported or manually edited chart.
+    const notes = savedChart()?.notes ?? currentNotes(song.buffer.duration);
     song.envelope ??= PulseChart.waveform(song.buffer);
     setState("editing");
     PulseEditor.open({
       context: audio, output: gain, buffer: song.buffer, peaks: song.peaks, envelope: song.envelope,
       notes, laneCount: lanes, name: song.name,
+      beat: chartMode.value === "bpm" ? 60 / ui.bpm.valueAsNumber : undefined,
       onClose(edited) {
         if (!edited) {
           setState(previousState);
@@ -280,7 +284,7 @@ ui.demo.addEventListener("click", () => {
   song = demoSong;
   configureSong("음악은 이 기기에서만 처리됩니다.");
 });
-for (const field of [ui.lanes, ui.difficulty, chartMode]) field.addEventListener("change", refreshSettings);
+for (const field of [ui.lanes, ui.difficulty, ui.grip, chartMode]) field.addEventListener("change", refreshSettings);
 ui.volume.addEventListener("input", () => {
   if (gain) gain.gain.value = Number(ui.volume.value) / 100;
 });
@@ -309,7 +313,7 @@ async function start() {
       source, queues, offset: Number(ui.offset.value) / 1000, approach: 6 / Number(ui.speed.value),
       zero: audio.currentTime + 3, duration: buffer.duration, pausedTime: 0,
       cursors: Array(lanes).fill(0), holds: Array(lanes).fill(null),
-      total: notes.reduce((sum, note) => sum + (note.end > note.time ? 2 : 1), 0),
+      total: PulseChart.units(notes),
       counts: [0, 0, 0, 0, 0], earned: 0, judged: 0, combo: 0, best: 0, feedback: "", feedbackUntil: -Infinity
     };
     source.start(run.zero);
@@ -345,17 +349,28 @@ function feedback(rank, time, error) {
   run.feedbackUntil = time + 0.66;
 }
 
-function advanceLane(lane, time) {
+function advanceHold(lane, time) {
   const hold = run.holds[lane];
-  if (hold && time >= hold.end) {
-    run.holds[lane] = null;
-    feedback(0, time);
+  if (!hold) return;
+  const ends = hold.note.beatEnds;
+  // Process all beats crossed in this frame, including after a slow frame.
+  while (hold.next < ends.length && time >= ends[hold.next]) {
+    feedback(hold.rank, time);
+    hold.next++;
+    hold.rank = hold.pressed ? 0 : 4;
   }
+  if (hold.next === ends.length) run.holds[lane] = null;
+}
+
+function advanceLane(lane, time) {
+  advanceHold(lane, time);
   const queue = run.queues[lane];
   while (run.cursors[lane] < queue.length && time - queue[run.cursors[lane]].time > PulseChart.windowSeconds + 1e-9) {
     const note = queue[run.cursors[lane]++];
-    feedback(4, time);
-    if (note.end > note.time) feedback(4, time);
+    if (note.beatEnds) {
+      run.holds[lane] = { note, next: 0, rank: 4, pressed: false };
+      advanceHold(lane, time);
+    } else feedback(4, time);
   }
 }
 
@@ -366,15 +381,23 @@ function press(input, lane, stamp) {
   pads[lane].classList.add("active");
   const time = rawTime(stamp) - run.offset;
   advanceLane(lane, time);
-  if (run.holds[lane]) return;
+  const hold = run.holds[lane];
+  if (hold) {
+    // A broken beat remains a miss. The next full beat can be earned again.
+    hold.pressed = true;
+    return;
+  }
   const note = run.queues[lane][run.cursors[lane]];
   if (!note) return;
   const error = time - note.time;
   const rank = PulseChart.judge(error);
   if (rank === 4) return;
   run.cursors[lane]++;
-  feedback(rank, time, error);
-  if (note.end > note.time) run.holds[lane] = note;
+  if (!note.beatEnds) return feedback(rank, time, error);
+  run.holds[lane] = { note, next: 0, rank, pressed: true };
+  run.feedback = "HOLD";
+  run.feedbackUntil = time + 0.35;
+  advanceHold(lane, time);
 }
 
 function release(input, stamp, canceled = false) {
@@ -383,11 +406,19 @@ function release(input, stamp, canceled = false) {
   inputs.delete(input);
   if (--down[lane]) return;
   pads[lane].classList.remove("active");
+  const time = rawTime(stamp) - run.offset;
+  advanceHold(lane, time);
   const hold = run.holds[lane];
   if (!hold) return;
-  run.holds[lane] = null;
-  const time = rawTime(stamp) - run.offset;
-  feedback(canceled && time < hold.end ? 4 : PulseChart.judge(Math.min(0, time - hold.end)), time);
+  const remaining = hold.note.end - time;
+  if (!canceled && remaining <= PulseChart.windowSeconds && hold.next === hold.note.beatEnds.length - 1) {
+    // Releasing within the tail window completes the last beat only once.
+    feedback(Math.max(hold.rank, PulseChart.judge(remaining)), time);
+    run.holds[lane] = null;
+  } else {
+    hold.pressed = false;
+    hold.rank = 4;
+  }
 }
 
 async function togglePause() {
@@ -472,25 +503,30 @@ function draw(time = NaN) {
     if (!active) continue;
     const queue = run.queues[lane];
     const hold = run.holds[lane];
-    if (hold) drawNote(x, spacing, line, y(hold.end), color, true);
+    if (hold) drawNote(x, spacing, line, y(hold.note.end), hold.pressed ? color : "#ca8290", hold.note, y, hold.next);
     for (let index = run.cursors[lane]; index < queue.length; index++) {
       const note = queue[index];
       if (note.time > time + run.approach + 0.05) break;
-      drawNote(x, spacing, y(note.time), y(note.end), color, note.end > note.time);
+      drawNote(x, spacing, y(note.time), y(note.end), color, note, y);
     }
   }
   if (active && time < -0.04) ui.feedback.textContent = String(Math.max(1, Math.ceil(-time)));
   else ui.feedback.textContent = active && time < run.feedbackUntil ? run.feedback : "";
 }
 
-function drawNote(x, width, head, end, color, hold) {
+function drawNote(x, width, head, end, color, note, y, next = 0) {
   const padding = Math.min(8, width * 0.12);
   graphics.fillStyle = color;
-  if (hold) {
+  if (note.beatEnds) {
     graphics.globalAlpha = 0.52;
     graphics.fillRect(x + width * 0.28, end, width * 0.44, Math.max(0, head - end));
     graphics.globalAlpha = 1;
     graphics.fillRect(x + width * 0.22, end - 3, width * 0.56, 6);
+    for (let i = next; i < note.beatEnds.length - 1; i++) {
+      const mark = y(note.beatEnds[i]);
+      if (mark < 0) break;
+      graphics.fillRect(x + width * 0.28, mark - 1.5, width * 0.44, 3);
+    }
   }
   graphics.fillRect(x + padding, head - 5, width - 2 * padding, 10);
   graphics.fillStyle = "#ffffff85";

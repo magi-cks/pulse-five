@@ -13,7 +13,25 @@ const PulseChart = (() => {
     return rank < 0 ? 4 : rank;
   }
 
-  function assign(times, laneCount, difficulty, duration, holds) {
+  // A beat is scored when it has been held. Keep the measured tail as the
+  // last checkpoint, even if the singer ends a little before or after a beat.
+  function withBeats(note, beat) {
+    if (note.end === note.time) return note;
+    const count = Math.max(1, Math.round((note.end - note.time) / beat + 1e-7));
+    const beatEnds = Array.from({ length: count }, (_, i) =>
+      i === count - 1 ? note.end : note.time + (i + 1) * beat);
+    return { ...note, beatEnds };
+  }
+
+  function beatAt(peaks, time) {
+    return pulseInterval(peaks, lowerBound(peaks, time - 5), lowerBound(peaks, time + 8), 0.5);
+  }
+
+  function units(notes) {
+    return notes.reduce((sum, note) => sum + (note.beatEnds?.length ?? 1), 0);
+  }
+
+  function assign(times, laneCount, difficulty, duration, beat) {
     const paths = laneCount === 7 ? [0, 2, 4, 6, 5, 3, 1, 2, 5, 4, 1, 3, 6, 0] : [0, 1, 3, 4, 2, 3, 1, 0, 4, 3, 2, 1];
     const occupied = Array(laneCount).fill(-1);
     const notes = [];
@@ -21,9 +39,9 @@ const PulseChart = (() => {
       if (time < 0 || time > duration - 0.06) continue;
       const lane = paths[index % paths.length];
       if (time - occupied[lane] < 0.14) continue;
-      const hold = holds && difficulty !== "easy" && index % 11 === 7 && time + holds < duration - 0.15;
-      const end = hold ? time + holds : time;
-      notes.push({ lane, time, end });
+      const hold = difficulty !== "easy" && index % 11 === 7 && time + 2 * beat < duration - 0.15;
+      const end = hold ? time + 2 * beat : time;
+      notes.push(withBeats({ lane, time, end }, beat));
       occupied[lane] = end;
       if (difficulty !== "easy" && index % (difficulty === "hard" ? 7 : 12) === 3) {
         const other = (lane + Math.ceil(laneCount / 2)) % laneCount;
@@ -36,7 +54,7 @@ const PulseChart = (() => {
     return notes;
   }
 
-  function grid(duration, laneCount, difficulty, bpm, firstBeat) {
+  function grid(duration, laneCount, difficulty, bpm, firstBeat, thumbs = true) {
     if (!Number.isFinite(bpm) || bpm < 20 || bpm > 400 || !Number.isFinite(firstBeat) || firstBeat < 0 || firstBeat >= duration) {
       throw new Error("BPM은 20~400, 첫 박자는 곡 길이 안에서 입력하세요.");
     }
@@ -44,7 +62,57 @@ const PulseChart = (() => {
     const step = beat * { easy: 2, normal: 1, hard: 0.5 }[difficulty];
     const times = [];
     for (let i = 0; firstBeat + i * step < duration; i++) times.push(firstBeat + i * step);
-    return assign(times, laneCount, difficulty, duration, Math.max(0.3, 2 * beat));
+    const notes = assign(times, laneCount, difficulty, duration, beat);
+    return thumbs ? forThumbs(notes, laneCount, difficulty) : notes;
+  }
+
+  // A thumb owns its whole side until its hold and recovery time have ended.
+  // Space belongs to exactly one hand, chosen once for the whole note.
+  function forThumbs(notes, laneCount, difficulty) {
+    const center = (laneCount - 1) / 2;
+    const rest = { easy: 0.20, normal: 0.15, hard: 0.115 }[difficulty];
+    const hands = [null, null];
+    const laneEnds = Array(laneCount).fill(-Infinity);
+    const result = [];
+    for (const [index, note] of notes.entries()) {
+      const { time, end } = note;
+      let best = null;
+      for (const hand of [0, 1]) {
+        const prior = hands[hand];
+        const other = hands[1 - hand];
+        const gap = prior ? time - prior.end : Infinity;
+        if (gap < rest - 1e-7) continue;
+        const direction = hand ? 1 : -1;
+        // When a thumb is occupied, mirror its part onto the free side.
+        const distance = Math.abs(note.lane - center);
+        const target = center + direction * distance;
+        let sideCost = target === note.lane ? 0 : 3;
+        if (distance === 0) {
+          // Keep the hand that has more work during this hold available.
+          for (let i = index + 1; i < notes.length && notes[i].time < end + rest; i++) {
+            if ((notes[i].lane - center) * direction > 0) sideCost++;
+          }
+        }
+        for (let step = 0; step <= center; step++) {
+          const lane = center + direction * step;
+          if (time - laneEnds[lane] < 0.125 - 1e-7) continue;
+          if (!step && distance && other && other.end > time) continue;
+          const travel = prior ? Math.abs(lane - prior.lane) : 0;
+          if (gap < rest + 0.035 * Math.max(0, travel - 1) - 1e-7) continue;
+          let cost = sideCost + Math.abs(lane - target);
+          if (gap < 0.27) cost += 0.35 * travel;
+          if (gap < 0.45 && !travel) cost += 1.25;
+          if (!best || cost < best.cost) best = { hand, lane, cost };
+        }
+      }
+      // No spare thumb for a third accent. Do not shift the musical attack.
+      if (!best) continue;
+      const placed = { ...note, lane: best.lane, hand: best.hand };
+      laneEnds[best.lane] = end;
+      hands[best.hand] = placed;
+      result.push(placed);
+    }
+    return result.sort((a, b) => a.time - b.time || a.lane - b.lane);
   }
 
   // Downsample each channel separately and accumulate spectral power so stereo phase
@@ -287,12 +355,13 @@ const PulseChart = (() => {
     return peaks;
   }
 
-  function fromPeaks(peaks, duration, laneCount, difficulty) {
+  function fromPeaks(peaks, duration, laneCount, difficulty, thumbs = true) {
     const profile = {
       easy:   { density: 0.80, minGap: 0.32, maxGap: 0.55, minHold: 0.48, fingers: 1 },
       normal: { density: 0.43, minGap: 0.18, maxGap: 0.32, minHold: 0.39, fingers: 2 },
       hard:   { density: 0.25, minGap: 0.11, maxGap: 0.19, minHold: 0.32, fingers: 3 }
     }[difficulty];
+    if (thumbs) profile.fingers = Math.min(2, profile.fingers);
     const valid = peaks.filter(peak => Number.isFinite(peak.time) && peak.time >= 0 && peak.time < duration && Number.isFinite(peak.strength) && peak.strength > 0);
     const attacks = selectAttacks(valid, profile);
     if (!attacks.length) return [];
@@ -359,7 +428,7 @@ const PulseChart = (() => {
       const tail = Math.min(duration, peak.sustainEnd ?? time);
       const hold = pitched && tail - time >= profile.minHold && active < Math.max(1, profile.fingers - 1);
       const end = hold ? tail : time;
-      notes.push({ lane, time, end });
+      notes.push(withBeats({ lane, time, end }, beat));
       laneEnds[lane] = end;
       lastLane = lane;
       lastTime = time;
@@ -375,7 +444,8 @@ const PulseChart = (() => {
         }
       }
     }
-    return notes.sort((a, b) => a.time - b.time || a.lane - b.lane);
+    notes.sort((a, b) => a.time - b.time || a.lane - b.lane);
+    return thumbs ? forThumbs(notes, laneCount, difficulty) : notes;
   }
 
   function pulseInterval(peaks, first, last, fallback) {
@@ -388,15 +458,17 @@ const PulseChart = (() => {
         if (interval > 1.08) break;
         if (interval < 0.16) continue;
         const bin = Math.round(interval * 100);
-        const weight = Math.min(4, Math.sqrt(Math.min(peaks[j].strength, peaks[i].strength)));
+        const weight = Math.min(12, peaks[j].strength, peaks[i].strength);
         for (let d = -2; d <= 2; d++) votes[bin + d] += weight * (1 - 0.32 * Math.abs(d));
       }
     }
     let period = fallback;
     let best = 0;
     for (let i = 32; i <= 108; i++) {
-      const tempoWeight = 1 - 0.18 * Math.abs(Math.log2(i / 54));
-      const score = (votes[i] + 0.48 * votes[Math.round(i / 2)]) * tempoWeight;
+      // Give subdivisions a small tie break only. A strong half-beat bonus
+      // makes even a steady 120 BPM pulse score as 60 BPM.
+      const tempoWeight = 1 - 0.32 * Math.abs(Math.log2(i / 54));
+      const score = (votes[i] + 0.08 * votes[Math.round(i / 2)]) * tempoWeight;
       if (votes[i] >= 2 && score > best) {
         best = score;
         period = i / 100;
@@ -410,7 +482,7 @@ const PulseChart = (() => {
   function selectAttacks(peaks, profile) {
     const scores = new Float64Array(peaks.length + 1);
     const previous = new Int32Array(peaks.length + 1);
-    const periods = new Float32Array(peaks.length);
+    const periods = new Float64Array(peaks.length);
     let beat = 0.52;
     let updateAt = -Infinity;
     for (let i = 0; i < peaks.length; i++) {
@@ -490,7 +562,7 @@ const PulseChart = (() => {
     return { bins, secondsPerBin: hop / buffer.sampleRate };
   }
 
-  function fromJson(chart, duration) {
+  function fromJson(chart, duration, peaks = []) {
     if (!chart || chart.formatVersion !== 1 || ![5, 7].includes(chart.laneCount) || !Number.isSafeInteger(chart.ppq) || chart.ppq < 1 ||
         !Number.isSafeInteger(chart.gridOriginUs) || !Array.isArray(chart.tempoPoints) || !chart.tempoPoints.length || chart.tempoPoints.length > 10000 ||
         !Array.isArray(chart.notes) || !chart.notes.length || chart.notes.length > 100000) {
@@ -525,13 +597,38 @@ const PulseChart = (() => {
       }
       const time = seconds(note.startTick);
       const end = seconds(note.endTick);
-      if (time < 0 || end > duration) throw new Error("채보의 노트가 음악 길이를 벗어납니다.");
-      return { lane: note.lane, time, end };
+      if (time < 0 || end > duration || (note.kind === "hold" && end <= time)) throw new Error("채보의 노트가 음악 길이를 벗어납니다.");
+      const parsed = { lane: note.lane, time, end };
+      if (note.kind === "tap") return parsed;
+      if (note.beatTicks !== undefined) {
+        if (!Array.isArray(note.beatTicks) || note.beatTicks.some((tick, i) =>
+          !Number.isSafeInteger(tick) || tick <= (i ? note.beatTicks[i - 1] : note.startTick) || tick >= note.endTick)) {
+          throw new Error("롱노트의 박자 위치를 확인하세요.");
+        }
+        return { ...parsed, beatEnds: [...note.beatTicks.map(seconds), end] };
+      }
+      // Older editor exports used a fixed 250 BPM grid solely for storage.
+      if (peaks.length && chart.ppq === 960 && tempos.length === 1 && tempos[0].bpm === 250 &&
+          chart.gridOriginUs === 0 && /^n\d+$/.test(note.id)) {
+        return withBeats(parsed, beatAt(peaks, time));
+      }
+      return { ...parsed, startTick: note.startTick, endTick: note.endTick };
     }).sort((a, b) => a.time - b.time || a.lane - b.lane);
     const last = Array(chart.laneCount).fill(-1);
     for (const note of notes) {
       if (last[note.lane] >= note.time) throw new Error("같은 레인에 겹치는 노트가 있습니다.");
       last[note.lane] = note.end;
+    }
+    // Calculate after checking for overlaps. Each checkpoint follows the
+    // tempo map even when the BPM changes in the middle of a hold.
+    for (const note of notes) {
+      if (note.startTick === undefined) continue;
+      const { startTick, endTick } = note;
+      const count = Math.max(1, Math.round((endTick - startTick) / chart.ppq));
+      note.beatEnds = Array.from({ length: count }, (_, i) =>
+        i === count - 1 ? note.end : seconds(startTick + (i + 1) * chart.ppq));
+      delete note.startTick;
+      delete note.endTick;
     }
     return { laneCount: chart.laneCount, name: typeof chart.name === "string" ? chart.name.slice(0, 90) : "가져온 채보", notes };
   }
@@ -559,7 +656,9 @@ const PulseChart = (() => {
       const startTick = tick(note.time);
       const endTick = tick(note.end);
       if (kind === "hold" && endTick === startTick) throw new Error("내보내려는 롱노트의 길이가 너무 짧습니다.");
-      return { lane: note.lane, kind, startTick, endTick };
+      const result = { lane: note.lane, kind, startTick, endTick };
+      if (kind === "hold" && note.beatEnds) result.beatTicks = note.beatEnds.slice(0, -1).map(tick);
+      return result;
     }).sort((a, b) => a.startTick - b.startTick || a.lane - b.lane);
 
     const chart = {
@@ -608,5 +707,6 @@ const PulseChart = (() => {
     return buffer;
   }
 
-  return { keys, ranks, weights, windowSeconds, demoBpm, judge, grid, analyze, fromPeaks, lowerBound, nearestOnset, waveform, fromJson, toJson, demo };
+  return { keys, ranks, weights, windowSeconds, demoBpm, judge, grid, analyze, fromPeaks, forThumbs, beatAt, withBeats, units,
+    lowerBound, nearestOnset, waveform, fromJson, toJson, demo };
 })();

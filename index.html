@@ -5,10 +5,10 @@
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
   <meta name="theme-color" content="#101925">
   <title>Pulse Five · 리듬 플레이어</title>
-  <link rel="stylesheet" href="style.css">
-  <script defer src="chart.js"></script>
-  <script defer src="editor.js"></script>
-  <script defer src="game.js"></script>
+  <link rel="stylesheet" href="style.css?v=thumbs1">
+  <script defer src="chart.js?v=thumbs1"></script>
+  <script defer src="editor.js?v=thumbs1"></script>
+  <script defer src="game.js?v=thumbs1"></script>
 </head>
 <body>
   <main class="studio">
@@ -35,6 +35,7 @@
           <div class="fields">
             <label>레인<select id="lanes"><option value="5" selected>5키</option><option value="7">7키</option></select></label>
             <label>난이도<select id="difficulty"><option value="easy">쉬움</option><option value="normal" selected>보통</option><option value="hard">어려움</option></select></label>
+            <label>연주 방식<select id="grip"><option value="thumbs" selected>양엄지</option><option value="multi">여러 손가락</option></select></label>
             <label class="custom">채보<select id="chart-mode"><option value="auto">자동 분석</option><option value="bpm">BPM 입력</option><option value="file" disabled>채보 파일</option><option value="edited" disabled>수정 채보</option></select></label>
             <label class="custom manual" hidden>BPM<input id="bpm" type="number" value="120" min="20" max="400" step="any"></label>
             <label class="custom manual" hidden>첫 박자 (초)<input id="first-beat" type="number" value="0.5" min="0" step="any"></label>
