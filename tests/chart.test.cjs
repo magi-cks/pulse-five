@@ -4,6 +4,7 @@ const fs = require("node:fs");
 const vm = require("node:vm");
 const source = fs.readFileSync(require.resolve("../chart.js"), "utf8");
 const chart = vm.runInNewContext(source + "\nPulseChart", { performance, setTimeout });
+const difficulties = ["easy", "normal", "hard", "expert", "master"];
 
 function recording(duration, rate = 24000) {
   const samples = new Float32Array(Math.round(rate * duration));
@@ -70,7 +71,7 @@ test("dense charts respect finger limits and survive JSON export", () => {
   }));
   for (const lanes of [5, 7]) {
     let count = 0;
-    for (const [level, fingers] of [["easy", 1], ["normal", 2], ["hard", 2]]) {
+    for (const level of difficulties) {
       const notes = chart.fromPeaks(peaks, 16, lanes, level);
       assert.ok(notes.length > count);
       count = notes.length;
@@ -78,7 +79,7 @@ test("dense charts respect finger limits and survive JSON export", () => {
       checkThumbs(notes, lanes);
       for (const note of notes) {
         const simultaneous = notes.filter(n => n.time === note.time || (n.time < note.time && n.end > note.time));
-        assert.ok(simultaneous.length <= fingers);
+        assert.ok(simultaneous.length <= 2);
       }
       const json = chart.toJson(notes, lanes, level, 16);
       assert.equal(chart.fromJson(json, 16).notes.length, count);
@@ -89,10 +90,16 @@ test("dense charts respect finger limits and survive JSON export", () => {
 function checkThumbs(notes, lanes) {
   const center = (lanes - 1) / 2;
   const free = [-Infinity, -Infinity];
+  const previous = [null, null];
+  const laneEnds = Array(lanes).fill(-Infinity);
   for (const note of notes) {
     assert.ok(note.hand === 0 || note.hand === 1);
     assert.ok(note.hand === 0 ? note.lane <= center : note.lane >= center);
-    assert.ok(note.time >= free[note.hand] - 1e-7);
+    const travel = Math.abs(note.lane - previous[note.hand]);
+    assert.ok(note.time >= free[note.hand] + Math.max(0, travel - 1) * 0.035 - 1e-7);
+    assert.ok(note.time >= laneEnds[note.lane] + 0.125 - 1e-7);
+    previous[note.hand] = note.lane;
+    laneEnds[note.lane] = note.end;
     free[note.hand] = note.end + 0.115;
   }
 }
@@ -126,10 +133,54 @@ test("a center hold reserves one consistent hand through the phrase on 5 and 7 l
       assert.equal(notes[0].lane, center);
       for (const n of notes.slice(1)) assert.ok((n.lane - center) * side > 0);
     }
-    for (const level of ["easy", "normal", "hard"]) {
+    for (const level of difficulties) {
       checkThumbs(chart.grid(30, count, level, 160, 0.2), count);
     }
   }
+});
+
+test("the five demo levels increase density and keep all taps on the beat grid", () => {
+  const beat = 60 / chart.demoBpm;
+  for (const lanes of [5, 7]) {
+    let previous = 0;
+    for (const difficulty of difficulties) {
+      const notes = chart.grid(0.5 + 48 * beat, lanes, difficulty, chart.demoBpm, 0.5);
+      assert.ok(notes.length > previous);
+      previous = notes.length;
+      checkThumbs(notes, lanes);
+      for (const n of notes) {
+        const slot = (n.time - 0.5) * 4 / beat;
+        assert.ok(Math.abs(slot - Math.round(slot)) < 1e-6);
+      }
+    }
+  }
+});
+
+test("sparse ballad timing is preserved while Normal gains two-thumb accents", () => {
+  const peaks = Array.from({ length: 32 }, (_, i) => ({
+    time: i * 0.45, strength: 2 + (i % 4 === 0 ? 4 : 0), pitch: 60 + i % 5
+  }));
+  const easy = chart.fromPeaks(peaks, 15, 5, "easy");
+  const normal = chart.fromPeaks(peaks, 15, 5, "normal");
+  assert.ok(normal.length > easy.length);
+  assert.deepEqual([...new Set(normal.map(n => n.time))], Array.from(easy, n => n.time));
+  checkThumbs(normal, 5);
+});
+
+test("quiet subdivisions require rhythmic support and never fill a silent break", () => {
+  const peaks = Array.from({ length: 16 }, (_, i) => ({
+    time: 0.5 * i, strength: 5, pitch: 62 + i % 4,
+    subdivisions: [{ time: 0.5 * i + 0.125, strength: 0.87 }, { time: 0.5 * i + 0.31, strength: 0.92 }]
+  }));
+  peaks.push({ time: 16, strength: 6, pitch: 60 });
+  const base = chart.fromPeaks(peaks, 18, 5, "normal");
+  const advanced = chart.fromPeaks(peaks, 18, 5, "master");
+  assert.ok(base.every(n => peaks.some(p => p.time === n.time)));
+  assert.ok(advanced.some(n => n.time === 0.125));
+  assert.ok(!advanced.some(n => n.time > 7.5 && n.time < 16));
+  assert.ok(!advanced.some(n => Math.abs(n.time % 0.5 - 0.31) < 1e-6));
+  checkThumbs(advanced, 5);
+  assert.deepEqual(advanced, chart.fromPeaks(peaks, 18, 5, "master"));
 });
 
 test("steady attacks and quieter subdivisions keep the same pulse", () => {

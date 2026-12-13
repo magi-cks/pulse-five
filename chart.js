@@ -7,6 +7,15 @@ const PulseChart = (() => {
   const windowSeconds = 0.12;
   const demoBpm = 132;
   const thresholds = [0.022, 0.045, 0.08, windowSeconds];
+  // Easy and Normal use the timing profiles of the earlier Normal and Hard.
+  // The upper tiers select shorter intervals and arrange accents in phrases.
+  const levels = {
+    easy:   { density: 0.43, minGap: 0.18,  maxGap: 0.32,  minHold: 0.39, rest: 0.15,  tier: 0 },
+    normal: { density: 0.25, minGap: 0.11,  maxGap: 0.19,  minHold: 0.32, rest: 0.115, tier: 0 },
+    hard:   { density: 0.21, minGap: 0.105, maxGap: 0.16,  minHold: 0.32, rest: 0.115, tier: 1, chordGap: 3.5 },
+    expert: { density: 0.17, minGap: 0.09,  maxGap: 0.125, minHold: 0.32, rest: 0.115, tier: 2, chordGap: 2.05 },
+    master: { density: 0.13, minGap: 0.075, maxGap: 0.10,  minHold: 0.32, rest: 0.115, tier: 3, chordGap: 0.9 }
+  };
 
   function judge(error) {
     const rank = thresholds.findIndex(limit => Math.abs(error) <= limit + 1e-9);
@@ -39,11 +48,11 @@ const PulseChart = (() => {
       if (time < 0 || time > duration - 0.06) continue;
       const lane = paths[index % paths.length];
       if (time - occupied[lane] < 0.14) continue;
-      const hold = difficulty !== "easy" && index % 11 === 7 && time + 2 * beat < duration - 0.15;
+      const hold = index % 11 === 7 && time + 2 * beat < duration - 0.15;
       const end = hold ? time + 2 * beat : time;
       notes.push(withBeats({ lane, time, end }, beat));
       occupied[lane] = end;
-      if (difficulty !== "easy" && index % (difficulty === "hard" ? 7 : 12) === 3) {
+      if (index % (difficulty === "normal" ? 7 : 12) === 3) {
         const other = (lane + Math.ceil(laneCount / 2)) % laneCount;
         if (time - occupied[other] >= 0.14) {
           notes.push({ lane: other, time, end: time });
@@ -59,7 +68,25 @@ const PulseChart = (() => {
       throw new Error("BPM은 20~400, 첫 박자는 곡 길이 안에서 입력하세요.");
     }
     const beat = 60 / bpm;
-    const step = beat * { easy: 2, normal: 1, hard: 0.5 }[difficulty];
+    const { tier } = levels[difficulty];
+    if (tier) {
+      // Separate bursts from chord passages so both thumbs can recover.
+      const attacks = [];
+      const melody = [60, 63, 67, 70, 65, 63, 58, 55, 58, 62, 65, 67, 60, 65, 63, 58];
+      for (let i = 0; firstBeat + i * beat / 4 < duration - 0.06; i++) {
+        const time = firstBeat + i * beat / 4;
+        const slot = i % 16;
+        const fill = Math.floor(i / 16) % 2 === 1;
+        const start = fill ? [0, 10, 6, 2][tier] : [0, 16, 12, 8][tier];
+        if (i % 2 && (beat / 4 < 0.065 || slot < start || slot === 15)) continue;
+        const sustain = i % 32 === 4 && time + beat * 2 < duration;
+        attacks.push({ time, beat, pitch: melody[Math.floor(i / 2) % melody.length],
+          strength: slot === 0 ? 6 : i % 4 === 0 ? 4 : i % 2 === 0 ? 2 : 1,
+          sustainEnd: sustain ? time + beat * 2 : null });
+      }
+      return arrange(attacks, duration, laneCount, difficulty, thumbs);
+    }
+    const step = beat * (difficulty === "easy" ? 1 : 0.5);
     const times = [];
     for (let i = 0; firstBeat + i * step < duration; i++) times.push(firstBeat + i * step);
     const notes = assign(times, laneCount, difficulty, duration, beat);
@@ -70,7 +97,7 @@ const PulseChart = (() => {
   // Space belongs to exactly one hand, chosen once for the whole note.
   function forThumbs(notes, laneCount, difficulty) {
     const center = (laneCount - 1) / 2;
-    const rest = { easy: 0.20, normal: 0.15, hard: 0.115 }[difficulty];
+    const { rest, tier } = levels[difficulty];
     const hands = [null, null];
     const laneEnds = Array(laneCount).fill(-Infinity);
     const result = [];
@@ -101,13 +128,14 @@ const PulseChart = (() => {
           if (gap < rest + 0.035 * Math.max(0, travel - 1) - 1e-7) continue;
           let cost = sideCost + Math.abs(lane - target);
           if (gap < 0.27) cost += 0.35 * travel;
-          if (gap < 0.45 && !travel) cost += 1.25;
+          if (gap < 0.45 && !travel && !(tier >= 2 && gap >= 0.18 && note.repeat)) cost += 1.25;
           if (!best || cost < best.cost) best = { hand, lane, cost };
         }
       }
       // No spare thumb for a third accent. Do not shift the musical attack.
       if (!best) continue;
       const placed = { ...note, lane: best.lane, hand: best.hand };
+      delete placed.repeat;
       laneEnds[best.lane] = end;
       hands[best.hand] = placed;
       result.push(placed);
@@ -312,6 +340,7 @@ const PulseChart = (() => {
     }
 
     const events = [];
+    const softAttacks = [];
     const similar = (a, b) => a > 0 && b > 0 && Math.abs(a - b) <= 0.95;
     const lead = frame => pitches[frame * voices];
     // The trailing half-window is padded with silence. A file cut mid-note
@@ -325,6 +354,11 @@ const PulseChart = (() => {
         for (let j = first; j <= last; j++) sum += flux[j];
         const threshold = 0.10 + 1.7 * sum / (last - first + 1);
         if (flux[i] > threshold) strength = flux[i] / threshold;
+        else if (i >= 2 && i + 2 < count && flux[i] > threshold * 0.62 &&
+                 energy[i + 2] > energy[i - 2] * 0.85) {
+          softAttacks.push({ time: i * seconds, strength: flux[i] / threshold,
+            bass: bass[i + 1], treble: treble[i + 1], power: Math.sqrt(energy[i + 1]) });
+        }
       }
       // Keep persistent legato pitch changes even without a separate attack.
       if (!strength && i >= 2 && i + 2 < count && similar(lead(i - 2), lead(i - 1)) &&
@@ -350,33 +384,108 @@ const PulseChart = (() => {
       const time = i * seconds;
       const sustainEnd = tone ? trackRelease(pitches, levels, i, count, tone, seconds, buffer.duration) : null;
       peaks.push({ time, strength: event.strength, pitch: tone || null, sustainEnd,
+        power: Math.sqrt(energy[Math.min(count - 1, i + 1)]),
         bass: bass[Math.min(count - 1, i + 1)], treble: treble[Math.min(count - 1, i + 1)] });
+    }
+    // Keep quieter transients separate from the tempo and melody estimates.
+    for (const hit of softAttacks) {
+      const index = lowerBound(peaks, hit.time);
+      const before = peaks[index - 1];
+      const after = peaks[index];
+      if (!before || !after || hit.time - before.time < 0.09 || after.time - hit.time < 0.09) continue;
+      (before.subdivisions ??= []).push(hit);
     }
     return peaks;
   }
 
   function fromPeaks(peaks, duration, laneCount, difficulty, thumbs = true) {
-    const profile = {
-      easy:   { density: 0.80, minGap: 0.32, maxGap: 0.55, minHold: 0.48, fingers: 1 },
-      normal: { density: 0.43, minGap: 0.18, maxGap: 0.32, minHold: 0.39, fingers: 2 },
-      hard:   { density: 0.25, minGap: 0.11, maxGap: 0.19, minHold: 0.32, fingers: 3 }
-    }[difficulty];
-    if (thumbs) profile.fingers = Math.min(2, profile.fingers);
     const valid = peaks.filter(peak => Number.isFinite(peak.time) && peak.time >= 0 && peak.time < duration && Number.isFinite(peak.strength) && peak.strength > 0);
+    const profile = levels[difficulty];
     const attacks = selectAttacks(valid, profile);
+    return arrange(profile.tier >= 2 ? addSubdivisions(attacks, profile) : attacks, duration, laneCount, difficulty, thumbs);
+  }
+
+  function addSubdivisions(attacks, profile) {
+    const result = [];
+    for (const [i, p] of attacks.entries()) {
+      result.push(p);
+      if (!p.subdivisions || !attacks[i + 1]) continue;
+      const span = attacks[i + 1].time - p.time;
+      const step = p.beat / 4;
+      // Both accents must support the same grid. Keep the actual transient
+      // time, and never synthesize extra strikes in silence or during a rest.
+      if (span > p.beat * 1.1 || Math.abs(span - Math.round(span / step) * step) > 0.04) continue;
+      for (const hit of p.subdivisions) {
+        if (hit.strength < (profile.tier === 2 ? 0.82 : 0.62)) continue;
+        const offset = hit.time - p.time;
+        if (Math.abs(offset - Math.round(offset / step) * step) > 0.025) continue;
+        if (hit.time - result.at(-1).time < Math.max(0.09, step * 0.75)) continue;
+        result.push({ ...hit, beat: p.beat });
+      }
+    }
+    return result;
+  }
+
+  // Choose the strongest local accents first so an earlier, weaker beat
+  // cannot consume the space needed for the chorus downbeat.
+  function chordAccents(attacks, profile, thumbs) {
+    const { tier, chordGap, rest } = profile;
+    const powers = attacks.map(p => p.power || 0).sort((a, b) => a - b);
+    const reference = powers[Math.floor(powers.length * 0.75)] || 1;
+    let reservedUntil = -Infinity;
+    const candidates = attacks.map((peak, i) => {
+      if (thumbs && peak.time < reservedUntil + rest) return null;
+      if (thumbs && Number.isFinite(peak.pitch) && peak.sustainEnd - peak.time >= profile.minHold) reservedUntil = peak.sustainEnd;
+      const level = Math.min(1.5, (peak.power ?? reference) / reference);
+      const layered = Math.min(peak.bass || 0, peak.treble || 0);
+      const score = Math.log1p(peak.strength) + level * 0.65 + Math.min(0.5, layered * 4);
+      return { i, score };
+    }).filter(Boolean).sort((a, b) => b.score - a.score || a.i - b.i);
+    const selected = new Set();
+    const limit = Math.ceil(attacks.length * [0, 0.20, 0.34, 0.54][tier]);
+    for (const { i } of candidates.slice(0, limit)) {
+      const p = attacks[i];
+      if (i && p.time - attacks[i - 1].time < rest) continue;
+      if (i + 1 < attacks.length && attacks[i + 1].time - p.time < rest) continue;
+      const gap = Math.max(0.38, p.beat * chordGap);
+      let crowded = false;
+      for (let j = lowerBound(attacks, p.time - gap); j < attacks.length && attacks[j].time < p.time + gap; j++) {
+        if (selected.has(j) && Math.abs(attacks[j].time - p.time) < gap - 1e-6) {
+          crowded = true;
+          break;
+        }
+      }
+      if (!crowded) selected.add(i);
+    }
+    return selected;
+  }
+
+  function arrange(attacks, duration, laneCount, difficulty, thumbs) {
     if (!attacks.length) return [];
+    const profile = levels[difficulty];
+    const fingers = thumbs || difficulty === "easy" ? 2 : 3;
+    const chords = profile.tier ? chordAccents(attacks, profile, thumbs) : null;
     const pitches = attacks.map(peak => peak.pitch).filter(Number.isFinite).sort((a, b) => a - b);
     const low = pitches[Math.floor((pitches.length - 1) * 0.08)] ?? 60;
     const high = pitches[Math.ceil((pitches.length - 1) * 0.92)] ?? 72;
     const strengths = attacks.map(peak => peak.strength).sort((a, b) => a - b);
     const accent = Math.max(strengths[Math.floor((strengths.length - 1) * 0.82)], strengths[Math.floor(strengths.length / 2)] * 1.25);
+    // On slow tracks every attack can already fit Easy. Mark a few stronger
+    // beats with a second thumb on Normal instead of filling the gaps.
+    const sparse = difficulty === "normal" && attacks.length >= 12 && attacks.every((p, i) => {
+      const easyGap = Math.min(levels.easy.maxGap, Math.max(levels.easy.minGap, p.beat * levels.easy.density));
+      return !i || p.time - attacks[i - 1].time >= easyGap - 1e-7;
+    });
     const center = (laneCount - 1) / 2;
     const laneEnds = Array(laneCount).fill(-Infinity);
     const notes = [];
     let lastMelody = null;
     let lastChord = -Infinity;
+    let lastTail = -Infinity;
     let lastLane = -1;
     let lastTime = -Infinity;
+    let runLength = 0;
+    let repeated = false;
 
     function availableLane(target, time, excludeNear = null) {
       let best = -1;
@@ -388,8 +497,8 @@ const PulseChart = (() => {
         if (excludeNear === null) {
           const travel = Math.abs(lane - lastLane);
           const gap = time - lastTime;
-          if (!travel && gap < 0.62) cost += 1.3;
-          if (gap < 0.37) cost += Math.max(0, travel - 2) * 1.15;
+          if (!travel && gap < 0.62 && !repeated) cost += 1.3;
+          if (gap < 0.37 && !runLength) cost += Math.max(0, travel - 2) * 1.15;
         }
         if (cost < bestCost) {
           bestCost = cost;
@@ -399,10 +508,10 @@ const PulseChart = (() => {
       return best;
     }
 
-    for (const peak of attacks) {
+    for (const [i, peak] of attacks.entries()) {
       const { time, beat } = peak;
       const active = laneEnds.filter(end => end > time).length;
-      if (active >= profile.fingers) continue;
+      if (active >= fingers) continue;
       const pitched = Number.isFinite(peak.pitch);
       let target = center;
       if (pitched) {
@@ -420,22 +529,45 @@ const PulseChart = (() => {
         const color = (peak.treble ?? 0) - (peak.bass ?? 0);
         target = Math.round(center + center * Math.max(-1, Math.min(1, color * 1.8)));
       }
+      // Keep fast runs on alternating hands. Short trills use the inner
+      // pair; longer bursts fan out to neighbouring lanes at higher levels.
+      const gap = time - lastTime;
+      const quick = Math.min(0.28, beat * 0.55);
+      const nextGap = (attacks[i + 1]?.time ?? Infinity) - time;
+      const inRun = profile.tier && !active && gap <= quick && (runLength || nextGap <= quick);
+      runLength = inRun ? runLength + 1 : 0;
+      const samePitch = pitched && lastMelody && Math.abs(peak.pitch - lastMelody.pitch) < 0.8;
+      repeated = profile.tier >= 2 && !repeated && !active && samePitch && gap >= 0.18 &&
+        gap <= 0.34 && lastMelody.time === lastTime && lastLane !== center && !chords.has(i);
+      if (repeated) target = lastLane;
+      else if (inRun) {
+        const direction = lastLane < center ? 1 : -1;
+        const spread = profile.tier === 1 ? 1 : 1 + Math.floor(runLength / 2) % Math.min(center, profile.tier);
+        target = center + direction * spread;
+      }
       target = Math.max(0, Math.min(laneCount - 1, target));
       const lane = availableLane(target, time);
       if (lane < 0) continue;
 
       // Preserve measured tails and leave a finger available for accompaniment.
       const tail = Math.min(duration, peak.sustainEnd ?? time);
-      const hold = pitched && tail - time >= profile.minHold && active < Math.max(1, profile.fingers - 1);
+      const hold = pitched && tail - time >= profile.minHold && active < fingers - 1 && (!thumbs || !profile.tier || time - lastTail >= profile.rest);
+      if (hold) lastTail = tail;
       const end = hold ? tail : time;
-      notes.push(withBeats({ lane, time, end }, beat));
+      const note = withBeats({ lane, time, end }, beat);
+      if (repeated && thumbs) note.repeat = true;
+      notes.push(note);
       laneEnds[lane] = end;
       lastLane = lane;
       lastTime = time;
       if (pitched) lastMelody = { pitch: peak.pitch, time, lane };
 
       const layered = peak.bass > 0.12 && peak.treble > 0.12;
-      if (!hold && layered && peak.strength >= accent && active + 1 < profile.fingers && time - lastChord >= beat * 1.5) {
+      const slowAccent = sparse && i > 0 && peak.strength >= strengths[Math.floor(strengths.length / 2)] &&
+        time - lastChord >= beat * 8;
+      const double = chords ? chords.has(i) : !hold && (slowAccent ||
+        (layered && peak.strength >= accent && time - lastChord >= beat * 1.5));
+      if (double && active + 1 < fingers) {
         const other = availableLane(lane < center ? laneCount - 1 : 0, time, lane);
         if (other >= 0) {
           notes.push({ lane: other, time, end: time });
@@ -702,6 +834,14 @@ const PulseChart = (() => {
         const low = event % 2 === 0 ? 0.17 * sine(root, t) * Math.exp(-9 * t) : 0;
         const snare = event % 4 === 2 ? 0.18 * noise() * Math.exp(-31 * t) : 0;
         samples[i] += attack * (hat + lead + kick + low + snare);
+      }
+    }
+    // A soft hi-hat outlines the subdivisions used by the advanced demo.
+    for (let i = 3; i < 192; i += 2) {
+      if (i % 16 === 15 || i % 32 < 8) continue;
+      const start = Math.round((0.5 + i * beat / 4) * rate);
+      for (let j = 0; j < rate * 0.06; j++) {
+        samples[start + j] += noise() * 0.055 * Math.exp(-85 * j / rate);
       }
     }
     return buffer;

@@ -7,9 +7,9 @@ const graphics = canvas.getContext("2d");
 const colors = ["#88d8ff", "#bfadff", "#88d8ff", "#a4f4db", "#88d8ff", "#bfadff", "#88d8ff"];
 const chartMode = ui["chart-mode"];
 const editChart = ui["edit-chart"];
-const editable = [ui["audio-file"], ui.demo, ui.lanes, ui.difficulty, ui.grip, chartMode, ui["chart-file"], editChart, ui.bpm, ui["first-beat"], ui.speed, ui.offset];
+const editable = [ui["audio-file"], ui.demo, ui.lanes, ui.difficulty, ui.grip, chartMode, ui["chart-file"], editChart, ui.bpm, ui["first-beat"], ui.speed, ui.offset, ui.motion, ui.visibility];
 const demoSong = { name: "Signal Run", detail: "내장 데모 · 132 BPM" };
-const guidance = "노트가 판정선에 닿으면 누르세요.\n롱노트는 누른 채로 한 박마다 1콤보를 얻습니다.";
+const guidance = "판정선에 맞춰 누르세요. 롱노트는 한 박에 1콤보입니다.";
 let song = demoSong;
 let audio;
 let gain;
@@ -237,7 +237,9 @@ function refreshSettings() {
     const notes = currentNotes(song.buffer?.duration);
     const holds = notes.filter(note => note.end > note.time).length;
     const mode = chart && ui.grip.value === "thumbs" ? "양엄지용으로 재배치 · 원본 유지\n" : "";
-    detail = `${mode}탭 ${notes.length - holds}개 · 롱노트 ${holds}개 · 최대 ${PulseChart.units(notes)}콤보\n${guidance}`;
+    const doubles = notes.filter((n, i) => i && n.time === notes[i - 1].time && n.time !== notes[i - 2]?.time).length;
+    const level = chart ? chart.name : ui.difficulty.selectedOptions[0].textContent;
+    detail = `${mode}${level} · 최대 ${PulseChart.units(notes)}콤보\n탭 ${notes.length - holds}개 · 롱노트 ${holds}개 · 동시치기 ${doubles}회\n${guidance}`;
   }
   show(song.name, detail, "연주 시작");
   setState("ready");
@@ -319,6 +321,15 @@ ui.demo.addEventListener("click", () => {
   configureSong("음악은 이 기기에서만 처리됩니다.");
 });
 for (const field of [ui.lanes, ui.difficulty, ui.grip, chartMode]) field.addEventListener("change", refreshSettings);
+function describeEffects() {
+  const motion = { wave: "8박 주기로 0.7~1.3배 변속", boost: "판정선에 가까울수록 가속", brake: "판정선에 가까울수록 감속" };
+  const view = { hidden: "아래쪽에서 사라짐", sudden: "중간부터 등장", both: "중간 구간만 표시" };
+  const text = [motion[ui.motion.value], view[ui.visibility.value]].filter(Boolean).join(" · ");
+  ui["effect-hint"].textContent = text;
+  ui["effect-hint"].hidden = !text;
+}
+for (const field of [ui.motion, ui.visibility]) field.addEventListener("change", describeEffects);
+describeEffects();
 ui.volume.addEventListener("input", () => {
   if (gain) gain.gain.value = Number(ui.volume.value) / 100;
 });
@@ -337,6 +348,9 @@ async function start() {
     if (!ui.speed.checkValidity() || !ui.offset.checkValidity() || !ui.speed.value || !ui.offset.value) {
       throw new Error("노트 속도는 1~10, 판정 보정은 -200~200ms 범위로 입력하세요.");
     }
+    const beat = song === demoSong ? 60 / PulseChart.demoBpm :
+      chartMode.value === "bpm" ? 60 / ui.bpm.valueAsNumber : PulseChart.beatAt(song.peaks, notes[0].time + 5);
+    const scroll = createScroll(6 / Number(ui.speed.value), ui.motion.value, ui.visibility.value, beat, notes[0].time);
     const source = audio.createBufferSource();
     source.buffer = buffer;
     source.connect(gain);
@@ -344,7 +358,7 @@ async function start() {
     for (const note of notes) queues[note.lane].push(note);
     makePads();
     run = {
-      source, queues, offset: Number(ui.offset.value) / 1000, approach: 6 / Number(ui.speed.value),
+      source, queues, offset: Number(ui.offset.value) / 1000, scroll,
       zero: audio.currentTime + 3, duration: buffer.duration, pausedTime: 0,
       cursors: Array(lanes).fill(0), holds: Array(lanes).fill(null),
       total: PulseChart.units(notes),
@@ -510,6 +524,29 @@ function updateHud(progress = 0) {
   ui.accuracy.textContent = run?.judged ? `${(run.earned / (10 * run.judged)).toFixed(2)}%` : "—";
 }
 
+// Integrate velocity over the time between now and each note. This keeps
+// every head, beat mark and tail on the judgement line at its original time.
+function createScroll(approach, motion, visibility, beat, origin) {
+  const omega = 2 * Math.PI / (8 * beat);
+  const distance = t => t - 0.30 * Math.sin(omega * (t - origin)) / omega;
+  const clamp = value => Math.min(1, Math.max(0, value));
+  return {
+    position(now, hit) {
+      const remaining = motion === "wave" ? distance(hit) - distance(now) : hit - now;
+      const r = remaining / approach;
+      if (r <= 0 || r >= 1) return 1 - r;
+      if (motion === "boost") return 1 - r - 0.65 * r * (1 - r);
+      if (motion === "brake") return 1 - r + 0.65 * r * (1 - r);
+      return 1 - r;
+    },
+    opacity(position) {
+      const fadeIn = visibility === "sudden" || visibility === "both" ? clamp((position - 0.30) / 0.16) : 1;
+      const fadeOut = visibility === "hidden" || visibility === "both" ? clamp((0.88 - position) / 0.22) : 1;
+      return fadeIn * fadeOut;
+    }
+  };
+}
+
 function draw(time = NaN) {
   const width = canvas.clientWidth;
   const height = canvas.clientHeight;
@@ -526,7 +563,7 @@ function draw(time = NaN) {
   const spacing = width / count;
   const line = height - 25;
   const active = Number.isFinite(time);
-  const y = noteTime => line - (noteTime - time) * line / run.approach;
+  const y = noteTime => run.scroll.position(time, noteTime) * line;
   for (let lane = 0; lane < count; lane++) {
     const x = lane * spacing;
     const color = colors[lane + (count === 5 ? 1 : 0)];
@@ -542,21 +579,24 @@ function draw(time = NaN) {
     if (hold) drawNote(x, spacing, line, y(hold.note.end), hold.pressed ? color : "#ca8290", hold.note, y, hold.next);
     for (let index = run.cursors[lane]; index < queue.length; index++) {
       const note = queue[index];
-      if (note.time > time + run.approach + 0.05) break;
-      drawNote(x, spacing, y(note.time), y(note.end), color, note, y);
+      const head = y(note.time);
+      if (head < -6) break;
+      const alpha = run.scroll.opacity(head / line);
+      if (alpha > 0) drawNote(x, spacing, head, y(note.end), color, note, y, 0, alpha);
     }
   }
   if (active && time < -0.04) ui.feedback.textContent = String(Math.max(1, Math.ceil(-time)));
   else ui.feedback.textContent = active && time < run.feedbackUntil ? run.feedback : "";
 }
 
-function drawNote(x, width, head, end, color, note, y, next = 0) {
+function drawNote(x, width, head, end, color, note, y, next = 0, alpha = 1) {
   const padding = Math.min(8, width * 0.12);
+  graphics.globalAlpha = alpha;
   graphics.fillStyle = color;
   if (note.beatEnds) {
-    graphics.globalAlpha = 0.52;
+    graphics.globalAlpha = alpha * 0.52;
     graphics.fillRect(x + width * 0.28, end, width * 0.44, Math.max(0, head - end));
-    graphics.globalAlpha = 1;
+    graphics.globalAlpha = alpha;
     graphics.fillRect(x + width * 0.22, end - 3, width * 0.56, 6);
     for (let i = next; i < note.beatEnds.length - 1; i++) {
       const mark = y(note.beatEnds[i]);
@@ -567,6 +607,7 @@ function drawNote(x, width, head, end, color, note, y, next = 0) {
   graphics.fillRect(x + padding, head - 5, width - 2 * padding, 10);
   graphics.fillStyle = "#ffffff85";
   graphics.fillRect(x + padding, head - 5, width - 2 * padding, 2);
+  graphics.globalAlpha = 1;
 }
 
 document.addEventListener("keydown", event => {
