@@ -47,60 +47,408 @@ const PulseChart = (() => {
     return assign(times, laneCount, difficulty, duration, Math.max(0.3, 2 * beat));
   }
 
-  async function analyze(buffer) {
-    const channels = Array.from({ length: Math.min(buffer.numberOfChannels, 2) }, (_, index) => buffer.getChannelData(index));
-    const stride = Math.max(1, Math.floor(buffer.sampleRate / 12000));
-    const hop = Math.round(buffer.sampleRate / 100);
-    const count = Math.floor(buffer.length / hop);
-    const flux = new Float32Array(count);
-    let previousBass = 0;
-    let previousHigh = 0;
-    const low = channels.map(() => 0);
-    const alpha = 1 - Math.exp(-2 * Math.PI * 180 * stride / buffer.sampleRate);
-    for (let frame = 0; frame < count; frame++) {
-      let bass = 0;
-      let high = 0;
-      for (let i = frame * hop; i < (frame + 1) * hop; i += stride) {
-        for (let c = 0; c < channels.length; c++) {
-          const sample = channels[c][i];
-          low[c] += alpha * (sample - low[c]);
-          bass += Math.abs(low[c]);
-          high += Math.abs(sample - low[c]);
+  // Downsample each channel separately and accumulate spectral power so stereo phase
+  // cancellation does not hide an instrument. The Hann window is centered on the
+  // timestamp used for the chart and editor.
+  function spectrumReader(size) {
+    const real = new Float64Array(size);
+    const imag = new Float64Array(size);
+    const reversed = new Uint16Array(size);
+    const window = new Float64Array(size);
+    const cosine = new Float64Array(size / 2);
+    const sine = new Float64Array(size / 2);
+    for (let i = 0; i < size; i++) {
+      reversed[i] = (reversed[i >> 1] >> 1) | ((i & 1) * size / 2);
+      window[i] = 0.5 - 0.5 * Math.cos(2 * Math.PI * i / size);
+      if (i < size / 2) {
+        cosine[i] = Math.cos(2 * Math.PI * i / size);
+        sine[i] = -Math.sin(2 * Math.PI * i / size);
+      }
+    }
+    return (samples, power) => {
+      for (let i = 0; i < size; i++) real[reversed[i]] = samples[i] * window[i];
+      imag.fill(0);
+      for (let span = 2; span <= size; span *= 2) {
+        const half = span / 2;
+        const step = size / span;
+        for (let block = 0; block < size; block += span) {
+          for (let j = 0; j < half; j++) {
+            const a = block + j;
+            const b = a + half;
+            const k = j * step;
+            const r = cosine[k] * real[b] - sine[k] * imag[b];
+            const v = sine[k] * real[b] + cosine[k] * imag[b];
+            real[b] = real[a] - r;
+            imag[b] = imag[a] - v;
+            real[a] += r;
+            imag[a] += v;
+          }
         }
       }
-      const windowSize = Math.ceil(hop / stride) * channels.length;
-      const bassLevel = Math.log1p(40 * bass / windowSize);
-      const highLevel = Math.log1p(60 * high / windowSize);
-      flux[frame] = Math.max(0, bassLevel - previousBass) + 0.9 * Math.max(0, highLevel - previousHigh);
-      previousBass = bassLevel;
-      previousHigh = highLevel;
-      if (frame % 1000 === 999) await new Promise(resolve => setTimeout(resolve, 0));
+      for (let k = 1; k < power.length; k++) power[k] += real[k] * real[k] + imag[k] * imag[k];
+    };
+  }
+
+  // Keep several simultaneous tones so a new piano attack can be heard under
+  // a sustained vocal and a short accent need not prematurely end the vocal.
+  const voices = 5;
+
+  function toneLevel(pitches, levels, frame, tone) {
+    const offset = frame * voices;
+    for (let i = offset; i < offset + voices; i++) {
+      if (Math.abs(pitches[i] - tone) <= 0.9) return levels[i];
+    }
+    return 0;
+  }
+
+  function attackTone(pitches, levels, frame, count) {
+    const before = Math.max(0, frame - 3);
+    // Allow a few frames for the pitched part of a note to emerge after
+    // the initial percussion burst. Short clicks still use their onset time.
+    const after = Math.min(count - 1, frame + 4);
+    const offset = after * voices;
+    let best = 0;
+    let tone = null;
+    for (let i = offset; i < offset + voices && levels[i]; i++) {
+      const pitch = pitches[i];
+      const prior = frame < 3 ? 0 : toneLevel(pitches, levels, before, pitch);
+      const rise = levels[i] - prior;
+      if (rise < 0.28 * levels[i]) continue;
+      const follow = toneLevel(pitches, levels, Math.min(count - 1, frame + 8), pitch);
+      // Prefer a new, stable fundamental over one of its harmonics.
+      const score = (rise + Math.min(levels[i], follow)) / (1 + 0.18 * (i - offset));
+      if (score > best) {
+        best = score;
+        tone = pitch;
+      }
+    }
+    return tone;
+  }
+
+  function trackRelease(pitches, levels, frame, count, tone, seconds, duration) {
+    const start = Math.min(count - 1, frame + 4);
+    const tolerance = Math.ceil(0.07 / seconds);
+    let lastTone = start;
+    let maximum = toneLevel(pitches, levels, start, tone);
+    // Bound the lookahead even on extremely long, continuous drones.
+    const limit = Math.min(count, frame + Math.ceil(5 / seconds));
+    for (let j = start + 1; j < limit && j - lastTone <= tolerance; j++) {
+      const level = toneLevel(pitches, levels, j, tone);
+      if (level < Math.max(0.0018, maximum * 0.14)) continue;
+      if (j - start > tolerance) {
+        const prior = toneLevel(pitches, levels, j - 3, tone);
+        if (prior && level > 1.9 * prior && prior < maximum * 0.48) break;
+      }
+      lastTone = j;
+      maximum = Math.max(maximum, level);
+    }
+    return (lastTone - frame) * seconds >= 0.26 ? Math.min(duration, lastTone * seconds) : null;
+  }
+
+  async function analyze(buffer) {
+    const size = 512;
+    const bins = size / 2;
+    const stride = Math.max(1, Math.round(buffer.sampleRate / 11025));
+    const rate = buffer.sampleRate / stride;
+    const hop = Math.min(size / 2, Math.max(1, Math.round(rate * 0.015)));
+    const seconds = hop / rate;
+    const count = Math.ceil(buffer.length / (stride * hop));
+    const channels = Array.from({ length: Math.min(buffer.numberOfChannels, 2) }, (_, i) => buffer.getChannelData(i));
+    const windows = channels.map(() => new Float32Array(size));
+    const transform = spectrumReader(size);
+    const power = new Float64Array(bins);
+    const magnitude = new Float64Array(bins);
+    let previous = new Float64Array(bins);
+    let compressed = new Float64Array(bins);
+    const flux = new Float32Array(count);
+    const energy = new Float32Array(count);
+    const pitches = new Float32Array(count * voices);
+    const levels = new Float32Array(count * voices);
+    const pitchScores = new Float64Array(voices);
+    const bass = new Float32Array(count);
+    const treble = new Float32Array(count);
+    const hz = rate / size;
+    const firstPitch = Math.max(2, Math.ceil(90 / hz));
+    const lastPitch = Math.min(bins - 2, Math.floor(1600 / hz));
+    const scale = 4 / (size * Math.sqrt(channels.length));
+    let lastYield = performance.now();
+
+    for (let frame = 0; frame < count; frame++) {
+      power.fill(0);
+      for (let c = 0; c < channels.length; c++) {
+        const samples = windows[c];
+        if (frame) samples.copyWithin(0, hop);
+        // A box average before decimation limits high-frequency folding.
+        const from = frame ? size - hop : 0;
+        let offset = (frame * hop - size / 2 + from) * stride;
+        for (let i = from; i < size; i++, offset += stride) {
+          let sum = 0;
+          if (offset >= 0) {
+            const end = Math.min(buffer.length, offset + stride);
+            for (let k = offset; k < end; k++) sum += channels[c][k];
+          }
+          samples[i] = sum / stride;
+        }
+        transform(samples, power);
+      }
+
+      let full = 0;
+      let low = 0;
+      let high = 0;
+      let mid = 0;
+      for (let k = 1; k < bins; k++) {
+        magnitude[k] = Math.sqrt(power[k]) * scale;
+        full += power[k];
+        if (k * hz < 210) low += power[k];
+        if (k * hz >= 1500) high += power[k];
+        if (k >= firstPitch && k <= lastPitch) mid += power[k];
+        compressed[k] = Math.log1p(65 * magnitude[k]);
+        // Overlap neighbouring frequencies so vocal vibrato alone is not a new attack.
+        const reference = Math.max(previous[k], previous[k - 1], previous[k + 1] || 0);
+        flux[frame] += Math.max(0, compressed[k] - reference);
+      }
+      [previous, compressed] = [compressed, previous];
+      energy[frame] = full;
+      bass[frame] = full > 0 ? low / full : 0;
+      treble[frame] = full > 0 ? high / full : 0;
+
+      pitchScores.fill(0);
+      const offset = frame * voices;
+      for (let k = firstPitch; k <= lastPitch; k++) {
+        if (power[k] <= power[k - 1] || power[k] < power[k + 1] ||
+            power[k] < mid * 0.009 || magnitude[k] < 0.0018) continue;
+        // Harmonic support and a mild middle-register preference help a sung
+        // or played line stay visible when the mix has a sustained bass part.
+        const harmonic = magnitude[k] + 0.5 * (magnitude[2 * k] || 0) + 0.25 * (magnitude[3 * k] || 0);
+        const score = harmonic * Math.min(1.5, Math.sqrt(k * hz / 300));
+        if (score <= pitchScores[voices - 1]) continue;
+        let rank = voices - 1;
+        while (rank > 0 && score > pitchScores[rank - 1]) {
+          pitchScores[rank] = pitchScores[rank - 1];
+          pitches[offset + rank] = pitches[offset + rank - 1];
+          levels[offset + rank] = levels[offset + rank - 1];
+          rank--;
+        }
+        pitchScores[rank] = score;
+        const a = Math.log(Math.max(1e-12, magnitude[k - 1]));
+        const b = Math.log(magnitude[k]);
+        const d = Math.log(Math.max(1e-12, magnitude[k + 1]));
+        const fine = Math.max(-0.5, Math.min(0.5, (a - d) / (2 * (a + d - 2 * b) || -1)));
+        pitches[offset + rank] = 69 + 12 * Math.log2((k + fine) * hz / 440);
+        levels[offset + rank] = magnitude[k];
+      }
+      if (frame % 64 === 63 && performance.now() - lastYield > 25) {
+        await new Promise(resolve => setTimeout(resolve, 0));
+        lastYield = performance.now();
+      }
+    }
+
+    const events = [];
+    const similar = (a, b) => a > 0 && b > 0 && Math.abs(a - b) <= 0.95;
+    const lead = frame => pitches[frame * voices];
+    // The trailing half-window is padded with silence. A file cut mid-note
+    // otherwise looks like a broadband attack at the very end of the song.
+    for (let i = 0; i * hop + size / 2 < buffer.length / stride; i++) {
+      let strength = 0;
+      if (flux[i] >= (flux[i - 1] || 0) && flux[i] > (flux[i + 1] || 0)) {
+        const first = Math.max(0, i - 12);
+        const last = Math.min(count - 1, i + 12);
+        let sum = 0;
+        for (let j = first; j <= last; j++) sum += flux[j];
+        const threshold = 0.10 + 1.7 * sum / (last - first + 1);
+        if (flux[i] > threshold) strength = flux[i] / threshold;
+      }
+      // Keep persistent legato pitch changes even without a separate attack.
+      if (!strength && i >= 2 && i + 2 < count && similar(lead(i - 2), lead(i - 1)) &&
+          !similar(lead(i - 1), lead(i)) && similar(lead(i), lead(i + 1)) && similar(lead(i), lead(i + 2)) &&
+          energy[i + 2] > 0.35 * energy[i - 2] &&
+          toneLevel(pitches, levels, i - 2, lead(i)) < levels[i * voices] * 0.55) strength = 1.45;
+      if (!strength) continue;
+      const before = Math.max(0, i - 2);
+      const after = Math.min(count - 1, i + 2);
+      // A rapid release can briefly spread energy into adjacent spectral bins.
+      // Do not create a tap for the fading edge of the same pitched sound.
+      if (i >= 2 && energy[after] < energy[before] * 0.3 && (!lead(after) || similar(lead(before), lead(after)))) continue;
+      const previousEvent = events.at(-1);
+      if (previousEvent && (i - previousEvent.frame) * seconds < 0.075) {
+        if (strength > previousEvent.strength) events[events.length - 1] = { frame: i, strength };
+      } else events.push({ frame: i, strength });
     }
 
     const peaks = [];
-    for (let i = 0; i < count - 1; i++) {
-      if (flux[i] <= flux[i + 1] || (i > 0 && flux[i] <= flux[i - 1])) continue;
-      const first = Math.max(0, i - 16);
-      const last = Math.min(count - 1, i + 16);
-      let nearby = 0;
-      for (let j = first; j <= last; j++) nearby += flux[j];
-      const threshold = 0.045 + 1.6 * nearby / (last - first + 1);
-      if (flux[i] > threshold) peaks.push({ time: i * hop / buffer.sampleRate, strength: flux[i] / threshold });
+    for (const event of events) {
+      const i = event.frame;
+      const tone = attackTone(pitches, levels, i, count);
+      const time = i * seconds;
+      const sustainEnd = tone ? trackRelease(pitches, levels, i, count, tone, seconds, buffer.duration) : null;
+      peaks.push({ time, strength: event.strength, pitch: tone || null, sustainEnd,
+        bass: bass[Math.min(count - 1, i + 1)], treble: treble[Math.min(count - 1, i + 1)] });
     }
     return peaks;
   }
 
   function fromPeaks(peaks, duration, laneCount, difficulty) {
-    const gap = { easy: 0.50, normal: 0.28, hard: 0.15 }[difficulty];
-    const selected = [];
-    for (const peak of peaks) {
-      const last = selected.at(-1);
-      if (!last || peak.time - last.time >= gap) selected.push(peak);
-      else if (peak.strength > last.strength && (selected.length < 2 || peak.time - selected.at(-2).time >= gap)) {
-        selected[selected.length - 1] = peak;
+    const profile = {
+      easy:   { density: 0.80, minGap: 0.32, maxGap: 0.55, minHold: 0.48, fingers: 1 },
+      normal: { density: 0.43, minGap: 0.18, maxGap: 0.32, minHold: 0.39, fingers: 2 },
+      hard:   { density: 0.25, minGap: 0.11, maxGap: 0.19, minHold: 0.32, fingers: 3 }
+    }[difficulty];
+    const valid = peaks.filter(peak => Number.isFinite(peak.time) && peak.time >= 0 && peak.time < duration && Number.isFinite(peak.strength) && peak.strength > 0);
+    const attacks = selectAttacks(valid, profile);
+    if (!attacks.length) return [];
+    const pitches = attacks.map(peak => peak.pitch).filter(Number.isFinite).sort((a, b) => a - b);
+    const low = pitches[Math.floor((pitches.length - 1) * 0.08)] ?? 60;
+    const high = pitches[Math.ceil((pitches.length - 1) * 0.92)] ?? 72;
+    const strengths = attacks.map(peak => peak.strength).sort((a, b) => a - b);
+    const accent = Math.max(strengths[Math.floor((strengths.length - 1) * 0.82)], strengths[Math.floor(strengths.length / 2)] * 1.25);
+    const center = (laneCount - 1) / 2;
+    const laneEnds = Array(laneCount).fill(-Infinity);
+    const notes = [];
+    let lastMelody = null;
+    let lastChord = -Infinity;
+    let lastLane = -1;
+    let lastTime = -Infinity;
+
+    function availableLane(target, time, excludeNear = null) {
+      let best = -1;
+      let bestCost = Infinity;
+      for (let lane = 0; lane < laneCount; lane++) {
+        if (time - laneEnds[lane] < 0.125) continue;
+        if (excludeNear !== null && Math.abs(lane - excludeNear) < 2) continue;
+        let cost = Math.abs(lane - target);
+        if (excludeNear === null) {
+          const travel = Math.abs(lane - lastLane);
+          const gap = time - lastTime;
+          if (!travel && gap < 0.62) cost += 1.3;
+          if (gap < 0.37) cost += Math.max(0, travel - 2) * 1.15;
+        }
+        if (cost < bestCost) {
+          bestCost = cost;
+          best = lane;
+        }
+      }
+      return best;
+    }
+
+    for (const peak of attacks) {
+      const { time, beat } = peak;
+      const active = laneEnds.filter(end => end > time).length;
+      if (active >= profile.fingers) continue;
+      const pitched = Number.isFinite(peak.pitch);
+      let target = center;
+      if (pitched) {
+        const pitchCenter = (low + high) / 2;
+        target = Math.round(center + (peak.pitch - pitchCenter) * (laneCount - 1) / Math.max(7, high - low));
+        if (lastMelody && time - lastMelody.time < beat * 2.5) {
+          const interval = peak.pitch - lastMelody.pitch;
+          if (Math.abs(interval) >= 0.85) {
+            if (interval > 0) target = Math.max(lastMelody.lane + 1, target);
+            else target = Math.min(lastMelody.lane - 1, target);
+          }
+        }
+      } else {
+        // Bass attacks stay under the left hand, bright transients under the right.
+        const color = (peak.treble ?? 0) - (peak.bass ?? 0);
+        target = Math.round(center + center * Math.max(-1, Math.min(1, color * 1.8)));
+      }
+      target = Math.max(0, Math.min(laneCount - 1, target));
+      const lane = availableLane(target, time);
+      if (lane < 0) continue;
+
+      // Preserve measured tails and leave a finger available for accompaniment.
+      const tail = Math.min(duration, peak.sustainEnd ?? time);
+      const hold = pitched && tail - time >= profile.minHold && active < Math.max(1, profile.fingers - 1);
+      const end = hold ? tail : time;
+      notes.push({ lane, time, end });
+      laneEnds[lane] = end;
+      lastLane = lane;
+      lastTime = time;
+      if (pitched) lastMelody = { pitch: peak.pitch, time, lane };
+
+      const layered = peak.bass > 0.12 && peak.treble > 0.12;
+      if (!hold && layered && peak.strength >= accent && active + 1 < profile.fingers && time - lastChord >= beat * 1.5) {
+        const other = availableLane(lane < center ? laneCount - 1 : 0, time, lane);
+        if (other >= 0) {
+          notes.push({ lane: other, time, end: time });
+          laneEnds[other] = time;
+          lastChord = time;
+        }
       }
     }
-    return assign(selected.map(peak => peak.time), laneCount, difficulty, duration, 0);
+    return notes.sort((a, b) => a.time - b.time || a.lane - b.lane);
+  }
+
+  function pulseInterval(peaks, first, last, fallback) {
+    // Estimate the local pulse from recurring onset intervals. Also score
+    // half beats so a constant hi-hat does not double the perceived tempo.
+    const votes = new Float64Array(112);
+    for (let i = first + 1; i < last; i++) {
+      for (let j = i - 1; j >= first; j--) {
+        const interval = peaks[i].time - peaks[j].time;
+        if (interval > 1.08) break;
+        if (interval < 0.16) continue;
+        const bin = Math.round(interval * 100);
+        const weight = Math.min(4, Math.sqrt(Math.min(peaks[j].strength, peaks[i].strength)));
+        for (let d = -2; d <= 2; d++) votes[bin + d] += weight * (1 - 0.32 * Math.abs(d));
+      }
+    }
+    let period = fallback;
+    let best = 0;
+    for (let i = 32; i <= 108; i++) {
+      const tempoWeight = 1 - 0.18 * Math.abs(Math.log2(i / 54));
+      const score = (votes[i] + 0.48 * votes[Math.round(i / 2)]) * tempoWeight;
+      if (votes[i] >= 2 && score > best) {
+        best = score;
+        period = i / 100;
+      }
+    }
+    return period;
+  }
+
+  // Score timing separately from fingering. Reward pulse-consistent passages,
+  // but preserve expressive attack times and sustained or accented offbeats.
+  function selectAttacks(peaks, profile) {
+    const scores = new Float64Array(peaks.length + 1);
+    const previous = new Int32Array(peaks.length + 1);
+    const periods = new Float32Array(peaks.length);
+    let beat = 0.52;
+    let updateAt = -Infinity;
+    for (let i = 0; i < peaks.length; i++) {
+      const peak = peaks[i];
+      if (peak.time >= updateAt) {
+        const first = lowerBound(peaks, peak.time - 5);
+        const last = lowerBound(peaks, peak.time + 8);
+        beat = pulseInterval(peaks, first, last, beat);
+        updateAt = peak.time + 3;
+      }
+      periods[i] = beat;
+      const gap = Math.max(profile.minGap, Math.min(profile.maxGap, beat * profile.density));
+      const eligible = lowerBound(peaks, peak.time - gap + 1e-7);
+      const held = Number.isFinite(peak.sustainEnd) && peak.sustainEnd - peak.time >= profile.minHold;
+      let support = 0;
+      for (const offset of [-beat, -beat / 2, beat / 2, beat]) {
+        const neighbour = nearestOnset(peaks, peak.time + offset, 0.045);
+        if (neighbour) support += 1 - Math.abs(neighbour.time - peak.time - offset) / 0.045;
+      }
+      const salience = Math.log1p(peak.strength) + 0.36 * support + (held ? 1.6 : 0);
+      const score = scores[eligible] + salience - profile.density;
+      if (score > scores[i]) {
+        scores[i + 1] = score;
+        previous[i + 1] = eligible;
+      } else {
+        scores[i + 1] = scores[i];
+        previous[i + 1] = -1;
+      }
+    }
+    const selected = [];
+    for (let i = peaks.length; i > 0;) {
+      if (previous[i] < 0) i--;
+      else {
+        selected.push({ ...peaks[i - 1], beat: periods[i - 1] });
+        i = previous[i];
+      }
+    }
+    return selected.reverse();
   }
 
   function lowerBound(items, time) {

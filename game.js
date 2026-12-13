@@ -17,6 +17,7 @@ let state = "ready";
 let animation;
 let pads = [];
 const inputs = new Map();
+const padPointers = new Map();
 let down = [];
 
 function setupAudio() {
@@ -76,11 +77,16 @@ function currentNotes(duration) {
   const chart = savedChart();
   if (chart) return chart.notes;
   if (chartMode.value === "bpm") return PulseChart.grid(duration, lanes, difficulty, ui.bpm.valueAsNumber, ui["first-beat"].valueAsNumber);
-  return PulseChart.fromPeaks(song.peaks, duration, lanes, difficulty);
+  if (song.autoChart?.lanes !== lanes || song.autoChart.difficulty !== difficulty) {
+    const notes = PulseChart.fromPeaks(song.peaks, duration, lanes, difficulty);
+    song.autoChart = { lanes, difficulty, notes };
+  }
+  return song.autoChart.notes;
 }
 
 function makePads() {
   inputs.clear();
+  padPointers.clear();
   down = Array(laneCount()).fill(0);
   ui.pads.style.setProperty("--lanes", laneCount());
   pads = PulseChart.keys[laneCount()].map((key, lane) => {
@@ -90,18 +96,89 @@ function makePads() {
     button.textContent = key === "Space" ? "␣" : key;
     button.setAttribute("aria-label", `${lane + 1}번 레인 · ${key}`);
     button.style.setProperty("--lane", colors[lane + (laneCount() === 5 ? 1 : 0)]);
-    button.addEventListener("pointerdown", event => {
-      if (event.button !== 0 || state !== "running") return;
-      event.preventDefault();
-      button.setPointerCapture(event.pointerId);
-      press(`p${event.pointerId}`, lane, event.timeStamp);
-    });
-    for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
-      button.addEventListener(type, event => release(`p${event.pointerId}`, event.timeStamp, type !== "pointerup"));
-    }
     return button;
   });
   ui.pads.replaceChildren(...pads);
+}
+
+function padLaneAt(x, y, bounds) {
+  if (x < bounds.left || x >= bounds.right || y < bounds.top || y >= bounds.bottom) return -1;
+  return Math.floor((x - bounds.left) * pads.length / bounds.width);
+}
+
+function enterPadLane(input, lane, stamp) {
+  if (inputs.get(input) === lane) return;
+  release(input, stamp);
+  if (lane >= 0) press(input, lane, stamp);
+}
+
+function tracePadMovement(input, previous, sample, bounds) {
+  const x = sample.clientX;
+  const y = sample.clientY;
+  const dx = x - previous.x;
+  const dy = y - previous.y;
+  const lane = padLaneAt(x, y, bounds);
+
+  // A browser can deliver one sample for a stroke across several pads.
+  // Split its path at the pad edges and route each interval in travel order.
+  if (dx || dy) {
+    const edges = [1];
+    if (dx) {
+      for (let i = 0; i <= pads.length; i++) {
+        const fraction = (bounds.left + bounds.width * i / pads.length - previous.x) / dx;
+        if (fraction > 0 && fraction < 1) edges.push(fraction);
+      }
+    }
+    if (dy) {
+      for (const edge of [bounds.top, bounds.bottom]) {
+        const fraction = (edge - previous.y) / dy;
+        if (fraction > 0 && fraction < 1) edges.push(fraction);
+      }
+    }
+    // A long gap may be stationary time on a hold, not time spent sliding.
+    const elapsed = Math.min(50, Math.max(0, sample.timeStamp - previous.stamp));
+    let start = 0;
+    for (const end of edges.sort((a, b) => a - b)) {
+      if (end <= start) continue;
+      const middle = (start + end) / 2;
+      const crossed = padLaneAt(previous.x + dx * middle, previous.y + dy * middle, bounds);
+      enterPadLane(input, crossed, sample.timeStamp - (1 - start) * elapsed);
+      start = end;
+    }
+  }
+  enterPadLane(input, lane, sample.timeStamp);
+  previous.x = x;
+  previous.y = y;
+  previous.stamp = sample.timeStamp;
+}
+
+ui.pads.addEventListener("pointerdown", event => {
+  if (event.button !== 0 || state !== "running") return;
+  const lane = padLaneAt(event.clientX, event.clientY, ui.pads.getBoundingClientRect());
+  if (lane < 0) return;
+  event.preventDefault();
+  ui.pads.setPointerCapture(event.pointerId);
+  padPointers.set(event.pointerId, { x: event.clientX, y: event.clientY, stamp: event.timeStamp });
+  press(`p${event.pointerId}`, lane, event.timeStamp);
+});
+
+function trackPadPointer(event) {
+  const previous = padPointers.get(event.pointerId);
+  if (!previous) return;
+  const bounds = ui.pads.getBoundingClientRect();
+  const input = `p${event.pointerId}`;
+  for (const sample of event.getCoalescedEvents?.() ?? []) tracePadMovement(input, previous, sample, bounds);
+  tracePadMovement(input, previous, event, bounds);
+}
+
+ui.pads.addEventListener("pointermove", trackPadPointer);
+for (const type of ["pointerup", "pointercancel", "lostpointercapture"]) {
+  ui.pads.addEventListener(type, event => {
+    if (type === "lostpointercapture" && event.target !== ui.pads) return;
+    if (type === "pointerup") trackPadPointer(event);
+    padPointers.delete(event.pointerId);
+    release(`p${event.pointerId}`, event.timeStamp, type !== "pointerup");
+  });
 }
 
 function configureSong(message) {
@@ -120,7 +197,14 @@ function refreshSettings() {
   editChart.hidden = song === demoSong;
   for (const node of document.querySelectorAll(".custom")) node.hidden = song === demoSong || (node.classList.contains("manual") && chartMode.value !== "bpm");
   run = null;
-  show(song.name, chart ? `${chart.name} · ${chart.notes.length}노트\n${guidance}` : guidance, "연주 시작");
+  let detail = guidance;
+  if (chart) detail = `${chart.name} · ${chart.notes.length}노트\n${guidance}`;
+  else if (song !== demoSong && chartMode.value === "auto") {
+    const notes = currentNotes(song.buffer.duration);
+    const holds = notes.filter(note => note.end > note.time).length;
+    detail = `탭 ${notes.length - holds}개 · 롱노트 ${holds}개\n${guidance}`;
+  }
+  show(song.name, detail, "연주 시작");
   setState("ready");
   makePads();
   updateHud();
@@ -132,7 +216,7 @@ ui["audio-file"].addEventListener("change", async event => {
   event.target.value = "";
   if (!file) return;
   setState("loading");
-  show("음악 불러오는 중", "음악을 읽고 노트 후보를 찾는 중입니다.", "잠시만 기다려 주세요");
+  show("음악 불러오는 중", "음의 시작과 높이, 이어지는 길이를 분석하고 있습니다.", "잠시만 기다려 주세요");
   try {
     setupAudio();
     const buffer = await audio.decodeAudioData(await file.arrayBuffer());
@@ -434,6 +518,7 @@ document.addEventListener("keyup", event => {
 function interrupt() {
   if (state !== "running") return;
   togglePause();
+  padPointers.clear();
   for (const input of inputs.keys()) release(input, performance.now(), true);
 }
 window.addEventListener("blur", interrupt);
